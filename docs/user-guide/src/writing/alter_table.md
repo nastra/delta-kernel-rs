@@ -101,15 +101,15 @@ commit. See [Check constraints](./check_constraints.md) for the acknowledgement.
 
 ## Validation rules
 
-`build()` checks each added field against these rules and validates the whole resulting table
-configuration. If any check fails, `build()` returns an error and no commit is attempted.
+`build()` checks each added field against these rules. If any check fails, `build()` returns an
+error and no commit is attempted.
 
 | Rule | Why |
 |------|-----|
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
-| The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. |
+| The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. Only the added field itself is checked. Unlike CREATE TABLE, an update does not add the `invariants` feature for non-null nested fields: that feature governs `delta.invariants` annotations, not nullability. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
-| The field name must not be a materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
+| A top-level field name must not equal a configured materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |
 
 When the evolved schema needs a table feature that the protocol lacks, Kernel adds it and the
@@ -159,6 +159,8 @@ and value-validated. Repeated calls merge. Two entries for the same `delta.*` ke
 Feature-enabling properties (for example `delta.enableChangeDataFeed`), `delta.feature.*` signals,
 unknown `delta.*` keys, and CHECK constraints are rejected. Setting properties does not change the
 protocol. Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+On column-mapped IcebergCompat tables, a property update also assigns any missing nested
+column-mapping ids and updates `delta.columnMapping.maxColumnId`.
 
 Like a schema change, a property update validates the whole resulting table configuration (see
 [Validation rules](#validation-rules)).
