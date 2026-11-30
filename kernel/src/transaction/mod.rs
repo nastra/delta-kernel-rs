@@ -1092,11 +1092,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .map_err(KernelError::invalid_transaction_state)?;
         match (self.is_create_table(), &self.operation) {
             (true, CommitOperation::CreateTable) => Ok(()),
-            // ALTER must commit at least one table-level action.
             (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if !self.should_emit_metadata
-                    && !self.should_emit_protocol
-                    && self.system_domain_metadata_additions.is_empty() =>
+                if !self.has_table_level_actions() =>
             {
                 Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one table change",
@@ -1132,6 +1129,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 "CREATE TABLE cannot use an update-table transaction",
             )),
         }
+    }
+
+    /// True iff this transaction commits a Metadata, Protocol, or system domain metadata action,
+    /// the actions that make up an ALTER TABLE.
+    fn has_table_level_actions(&self) -> bool {
+        self.should_emit_metadata
+            || self.should_emit_protocol
+            || !self.system_domain_metadata_additions.is_empty()
     }
 
     /// True iff this transaction stages any data-file batch (add, remove, or DV update).
@@ -1622,6 +1627,7 @@ mod tests {
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
     use crate::arrow::record_batch::RecordBatch;
+    use crate::clustering::create_clustering_domain_metadata;
     use crate::committer::{CommitResponse, FileSystemCommitter, PublishMetadata};
     use crate::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
     use crate::engine::arrow_data::ArrowEngineData;
@@ -2982,6 +2988,23 @@ mod tests {
         let error = result.expect_err("invalid internal operation must be rejected");
         assert!(matches!(&error, KernelError::InvalidTransactionState(_)));
         assert!(error.to_string().contains(expected), "{error}");
+        Ok(())
+    }
+
+    #[rstest]
+    fn alter_with_only_protocol_or_system_domain_passes(
+        #[values(true, false)] protocol_only: bool,
+    ) -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
+        txn.operation = CommitOperation::UpdateTable(UpdateTableOperation::AlterTable);
+        txn.data_change = false;
+        if protocol_only {
+            txn.should_emit_protocol = true;
+        } else {
+            txn.system_domain_metadata_additions = vec![create_clustering_domain_metadata(&[])];
+        }
+        assert!(!txn.should_emit_metadata);
+        txn.validate_operation_compatibility()?;
         Ok(())
     }
 
