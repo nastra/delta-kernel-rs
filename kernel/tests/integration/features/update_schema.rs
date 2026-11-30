@@ -1728,6 +1728,73 @@ async fn renamed_column_reads_across_versions(
     Ok(())
 }
 
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_after_a_schema_update_read_back_with_earlier_files(
+    #[values("name", "id")] cm_mode: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot = create(
+        &table_path,
+        engine.as_ref(),
+        flat_schema(),
+        &[("delta.columnMapping.mode", cm_mode)],
+        None,
+    )?;
+    let batch = batch_from_json(&snapshot, r#"{"id": 1, "name": "a", "zip": "z1"}"#);
+    let written = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let schema = written.schema();
+    let extra = StructType::try_new([StructField::nullable("k", DataType::STRING)]).unwrap();
+    let updated = with_fields([
+        field(&schema, "id"),
+        field(&schema, "name").with_name("label"),
+        StructField::nullable("extra", extra),
+    ]);
+    let updated = update_schema(&written, engine.as_ref(), updated)?;
+    let batch = batch_from_json(&updated, r#"{"id": 2, "label": "b", "extra": {"k": "v"}}"#);
+    let latest = write_batch_to_table(&updated, engine.as_ref(), batch, HashMap::new()).await?;
+    assert_eq!(latest.schema(), updated.schema());
+
+    let mut rows: Vec<(i32, String, Option<String>)> = Vec::new();
+    for batch in read_scan(&latest.clone().scan_builder().build()?, engine.clone())? {
+        assert_eq!(batch.num_columns(), 3, "the dropped column is not read");
+        let ids = batch.column(0).as_primitive::<Int32Type>();
+        let labels = batch.column(1).as_string::<i32>();
+        let extra = batch.column(2).as_struct();
+        let keys = extra.column(0).as_string::<i32>();
+        for row in 0..batch.num_rows() {
+            let k = (!extra.is_null(row) && !keys.is_null(row)).then(|| keys.value(row).into());
+            rows.push((ids.value(row), labels.value(row).into(), k));
+        }
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        [(1, "a".into(), None), (2, "b".into(), Some("v".into()))]
+    );
+
+    // Stats of both files resolve under the renamed column, so each predicate keeps one file.
+    for (value, expected_ids) in [("a", vec![1]), ("b", vec![2])] {
+        let scan = latest
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(Predicate::eq(col!("label"), lit(value))))
+            .build()?;
+        let ids: Vec<i32> = read_scan(&scan, engine.clone())?
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, expected_ids, "predicate label = {value}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn updated_schema_keeps_kernel_managed_metadata_of_nested_retained_fields()
 -> delta_kernel::Result<()> {
