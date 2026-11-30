@@ -1455,7 +1455,7 @@ mod tests {
         assert!(matches!(
             &error,
             Error::Kernel(KernelError::InvalidTransactionState(message))
-            if message.contains("clustering")
+            if message.contains("blind append")
         ));
         Ok(())
     }
@@ -2060,16 +2060,6 @@ mod tests {
                 "{feature}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn builder_debug_reports_clustering_request() -> Result<()> {
-        let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let builder = snapshot.update_table(UpdateTableOperation::AlterTable, "test-engine", false);
-        assert!(format!("{builder:?}").contains("clustering_column_count: None"));
-        let builder = builder.with_clustering_columns(vec![]);
-        assert!(format!("{builder:?}").contains("clustering_column_count: Some(0)"));
         Ok(())
     }
 

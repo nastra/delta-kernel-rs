@@ -5688,6 +5688,7 @@ mod tests {
             not_null "Äpfel": STRING,
             not_null "Address": {
                 not_null "City": STRING,
+                not_null "Größe": STRING,
             },
         };
 
@@ -5710,6 +5711,17 @@ mod tests {
         assert_eq!(
             normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
             ["Äpfel"]
+        );
+        let cols = vec![ColumnName::new(["ADDRESS", "GRÖSSE"])];
+        assert_eq!(
+            normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
+            ["Address", "GRÖSSE"],
+            "lowercase comparison does not fold ß to ss"
+        );
+        let cols = vec![ColumnName::new(["address", "grÖße"])];
+        assert_eq!(
+            normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
+            ["Address", "Größe"]
         );
 
         // Already matching -> unchanged

@@ -107,6 +107,8 @@ fn assert_clustering_features(snapshot: &Snapshot) {
 #[case::replace(Some(vec![column_name!("id")]), vec![column_name!("address.city")], vec![column_name!("address.city")])]
 #[case::case_insensitive(Some(vec![column_name!("id")]), vec![column_name!("NAME"), column_name!("Address.City")], vec![column_name!("name"), column_name!("address.city")])]
 #[case::enable_on_unclustered(None, vec![column_name!("id"), column_name!("name")], vec![column_name!("id"), column_name!("name")])]
+#[case::clear(Some(vec![column_name!("id")]), vec![], vec![])]
+#[case::clear_on_unclustered(None, vec![], vec![])]
 #[tokio::test]
 async fn alter_table_replaces_clustering_columns_in_order(
     #[case] initial: Option<Vec<ColumnName>>,
@@ -209,16 +211,18 @@ async fn reasserting_current_clustering_columns_changes_only_the_domain() -> del
 
 /// A write can change clustering columns and add files in one commit. Only the new file collects
 /// statistics for the new key; existing files are not rewritten.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn write_changes_clustering_columns_and_adds_files_in_one_commit()
--> Result<(), Box<dyn std::error::Error>> {
+async fn write_changes_clustering_columns_and_adds_files_in_one_commit(
+    #[values(DataLayout::None, DataLayout::clustered(["id"]))] layout: DataLayout,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "name": STRING,
     };
     let created = create_table(&table_path, schema, "test-engine", true)
-        .with_data_layout(DataLayout::clustered(["id"]))
+        .with_data_layout(layout)
         .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?
@@ -254,6 +258,7 @@ async fn write_changes_clustering_columns_and_adds_files_in_one_commit()
     let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
 
     assert_eq!(snapshot.version(), 2);
+    assert_clustering_features(&snapshot);
     assert_eq!(
         physical_keys(&snapshot, engine.as_ref())?,
         Some(vec![column_name!("name")])
@@ -276,24 +281,34 @@ async fn write_changes_clustering_columns_and_adds_files_in_one_commit()
     Ok(())
 }
 
-#[rstest]
-#[tokio::test]
-async fn empty_clustering_columns_clear_keys_and_keep_features(
-    #[values(true, false)] initially_clustered: bool,
-) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let layout = if initially_clustered {
-        DataLayout::clustered(["id"])
-    } else {
-        DataLayout::None
-    };
-    let created = create(&table_path, engine.as_ref(), layout, "none")?;
+/// A clustering change in a later commit is read back after a checkpoint, and time travel to
+/// the create commit still sees the original columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clustering_change_is_read_after_checkpoint_and_with_time_travel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let created = create(
+        &table_path,
+        engine.as_ref(),
+        DataLayout::clustered(["id"]),
+        "none",
+    )?;
+    alter_clustering(&created, engine.as_ref(), vec![column_name!("name")])?;
+    reload(&table_path, engine.as_ref())?.checkpoint(engine.as_ref(), None)?;
 
-    alter_clustering(&created, engine.as_ref(), vec![])?;
-
-    let snapshot = reload(&table_path, engine.as_ref())?;
-    assert_eq!(physical_keys(&snapshot, engine.as_ref())?, Some(vec![]));
-    assert_clustering_features(&snapshot);
+    let latest = reload(&table_path, engine.as_ref())?;
+    assert_eq!(latest.version(), 1);
+    assert_eq!(
+        physical_keys(&latest, engine.as_ref())?,
+        Some(vec![column_name!("name")])
+    );
+    let original = Snapshot::builder_for(delta_kernel::try_parse_uri(&table_path)?)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    assert_eq!(
+        physical_keys(&original, engine.as_ref())?,
+        Some(vec![column_name!("id")])
+    );
     Ok(())
 }
 
