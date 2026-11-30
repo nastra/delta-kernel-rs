@@ -7,7 +7,7 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
-use super::update_metadata::prepare_update_table_metadata;
+use super::update_metadata::{prepare_update_table_metadata, validate_references_retained};
 use crate::actions::Metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
@@ -23,9 +23,7 @@ use crate::table_properties::{
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
-use crate::transaction::schema_update::{
-    evolve_metadata_to_schema, validate_schema_references_retained,
-};
+use crate::transaction::schema_update::evolve_metadata_to_schema;
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
@@ -592,7 +590,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
     if has_schema_changes {
         // This builder cannot change clustering columns, so the snapshot's are final. Stats
         // columns come from the final configuration, so a property change is checked too.
-        validate_schema_references_retained(
+        validate_references_retained(
             read_snapshot.table_configuration(),
             &effective_table_config,
             clustering_columns.as_deref(),

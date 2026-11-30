@@ -16,8 +16,7 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnIdAllocator, ColumnMappingMode, TableFeature, physical_to_logical_column_name_and_type,
-    try_assign_flat_column_mapping_info,
+    ColumnIdAllocator, ColumnMappingMode, TableFeature, try_assign_flat_column_mapping_info,
 };
 use crate::transaction::schema_evolution::{
     describe_new_field, metadata_with_schema, reject_metadata_columns, validate_new_field,
@@ -96,10 +95,12 @@ pub(crate) fn evolve_metadata_to_schema(
     for added in &diff.added_fields {
         validate_added_field(&added.field, &added.path)?;
     }
+    // Runs before the final table configuration is built, which would otherwise reject the missing
+    // partition column without saying that it was dropped or renamed.
     validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
     // Property updates cannot enable change data feed on an existing table, so the read
-    // configuration decides the reserved-name check. The `delta.dataSkippingStatsColumns` check
-    // runs on the final configuration in the builder, see `validate_schema_references_retained`.
+    // configuration decides the reserved-name check. Other column references are checked on the
+    // final configuration, see `validate_references_retained`.
     validate_schema(
         &schema,
         column_mapping_mode,
@@ -107,58 +108,6 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
 
     metadata_with_schema(table_config, Arc::new(schema), column_ids.grown())
-}
-
-/// Rejects a schema change after which a column reference of the final table configuration no
-/// longer resolves to the same field.
-///
-/// `physical_clustering_columns` are the clustering columns in effect after the transaction, by
-/// physical name. Renaming a clustering column keeps its physical name and therefore its
-/// clustering reference; dropping it would leave a dangling reference.
-/// `delta.dataSkippingStatsColumns` names columns by logical path, so its entries must not be
-/// dropped or renamed.
-pub(crate) fn validate_schema_references_retained(
-    read_config: &TableConfiguration,
-    final_config: &TableConfiguration,
-    physical_clustering_columns: Option<&[ColumnName]>,
-) -> KernelResult<()> {
-    if let Some(columns) = physical_clustering_columns {
-        validate_clustering_columns_retained(read_config, final_config, columns)?;
-    }
-    if let Some(columns) = &final_config.table_properties().data_skipping_stats_columns {
-        validate_stats_columns_unchanged(
-            columns,
-            &read_config.logical_schema(),
-            &final_config.logical_schema(),
-        )?;
-    }
-    Ok(())
-}
-
-/// Rejects an updated table configuration whose schema no longer contains every clustering column.
-fn validate_clustering_columns_retained(
-    read_config: &TableConfiguration,
-    updated_config: &TableConfiguration,
-    physical_clustering_columns: &[ColumnName],
-) -> KernelResult<()> {
-    let column_mapping_mode = updated_config.column_mapping_mode();
-    let updated_schema = updated_config.logical_schema();
-    for column in physical_clustering_columns {
-        if physical_to_logical_column_name_and_type(&updated_schema, column, column_mapping_mode)
-            .is_err()
-        {
-            let logical_name = physical_to_logical_column_name_and_type(
-                &read_config.logical_schema(),
-                column,
-                read_config.column_mapping_mode(),
-            )
-            .map_or_else(|_| column.clone(), |(name, _)| name);
-            return Err(KernelError::schema(format!(
-                "Cannot drop clustering column '{logical_name}'"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Rejects column-mapping metadata that does not identify an existing field.
@@ -404,60 +353,6 @@ fn validate_partition_columns_unchanged(
         );
     }
     Ok(())
-}
-
-/// Rejects dropping or renaming a column listed in `delta.dataSkippingStatsColumns`.
-///
-/// Kernel's stats collection resolves entries by exact name, while Delta Spark resolves them
-/// case-insensitively. An entry protects every column it resolves to either way, so neither
-/// engine loses the stats column or is left with an entry that names no column.
-fn validate_stats_columns_unchanged(
-    columns: &[ColumnName],
-    current_schema: &StructType,
-    schema: &StructType,
-) -> KernelResult<()> {
-    for column in columns {
-        for exact in [true, false] {
-            let Some(ids) = column_mapping_ids_at_path(current_schema, column, exact) else {
-                continue;
-            };
-            require!(
-                column_mapping_ids_at_path(schema, column, exact).as_ref() == Some(&ids),
-                KernelError::schema(format!(
-                    "Cannot drop or rename column '{column}': it is listed in \
-                     delta.dataSkippingStatsColumns"
-                ))
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Returns the column-mapping IDs of the struct fields along `path`, or `None` if the path does
-/// not resolve. Names match exactly if `exact` is set, and case-insensitively otherwise.
-fn column_mapping_ids_at_path(
-    schema: &StructType,
-    path: &ColumnName,
-    exact: bool,
-) -> Option<Vec<i64>> {
-    let mut ids = Vec::new();
-    let mut current = Some(schema);
-    for segment in path.path() {
-        let fields = current?;
-        let field = if exact {
-            fields.field(segment)?
-        } else {
-            fields
-                .fields()
-                .find(|field| field.name().eq_ignore_ascii_case(segment))?
-        };
-        ids.push(field.column_mapping_id()?);
-        current = match field.data_type() {
-            DataType::Struct(struct_type) => Some(struct_type),
-            _ => None,
-        };
-    }
-    Some(ids)
 }
 
 #[cfg(test)]
