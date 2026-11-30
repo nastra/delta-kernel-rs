@@ -42,8 +42,12 @@ use crate::table_features::{
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, check_reader_version_range,
     column_mapping_mode, extract_enabled_reader_features, get_any_level_column_physical_name,
     validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
+    validate_universal_format,
 };
-use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+use crate::table_properties::{
+    COLUMN_MAPPING_MODE, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+    MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties,
+};
 use crate::transforms::SchemaTransform as _;
 use crate::utils::require;
 use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version};
@@ -1318,6 +1322,56 @@ impl TableConfiguration {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Checks a configuration that a transaction commits as Metadata: Kernel must support writing
+    /// it, and it must pass the IcebergCompat V2 and V3 write checks, the UniForm configuration
+    /// checks, and the row-tracking column-name checks.
+    pub(crate) fn ensure_metadata_write_supported(&self) -> Result<()> {
+        self.ensure_write_supported()?;
+        for validator in ICEBERG_COMPAT_VALIDATORS {
+            validate_iceberg_compat_if_needed(
+                self,
+                validator,
+                IcebergCompatValidationContext::Write,
+            )?;
+        }
+        validate_universal_format(self)?;
+        self.validate_row_tracking_column_names()?;
+        Ok(())
+    }
+
+    /// Requires materialized row-tracking column names when row tracking is enabled, and rejects
+    /// configured names that equal a top-level logical or physical column name, whether or not row
+    /// tracking is enabled.
+    fn validate_row_tracking_column_names(&self) -> KernelResult<()> {
+        let configuration = self.metadata().configuration();
+        let row_tracking_enabled = self.table_properties().enable_row_tracking == Some(true);
+        let schema = self.logical_schema();
+        for key in [
+            MATERIALIZED_ROW_ID_COLUMN_NAME,
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+        ] {
+            let Some(name) = configuration.get(key) else {
+                if row_tracking_enabled {
+                    return Err(KernelError::generic(format!(
+                        "Row tracking is enabled but the materialized column name `{key}` is missing."
+                    )));
+                }
+                continue;
+            };
+            // Other writers resolve a physical-name annotation left over on a table with column
+            // mapping disabled too, so the annotation is resolved as in `name` mode.
+            let conflicts = |field: &StructField| {
+                field.name() == name || field.physical_name(ColumnMappingMode::Name) == name
+            };
+            if schema.fields().any(conflicts) {
+                return Err(KernelError::generic(format!(
+                    "Cannot use column name '{name}' because it is reserved for internal use"
+                )));
+            }
+        }
         Ok(())
     }
 

@@ -5,6 +5,7 @@
 //! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. Callers feed that
 //! constant and the validation context to [`validate_iceberg_compat_if_needed`].
 
+pub(crate) mod universal_format;
 pub(crate) mod v2;
 pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]

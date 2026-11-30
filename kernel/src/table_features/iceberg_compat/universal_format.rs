@@ -1,43 +1,19 @@
-//! Write-time validation of the table configuration that CREATE TABLE and metadata updates
-//! commit.
+//! Checks on `delta.universalFormat.enabledFormats` (UniForm), which depends on the enabled
+//! IcebergCompat versions.
 
-use crate::schema::StructField;
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::{
-    ColumnMappingMode, ICEBERG_COMPAT_VALIDATORS, IcebergCompatValidationContext,
-    validate_iceberg_compat_if_needed,
-};
 use crate::table_properties::{
-    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
-    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
-    UNIVERSAL_FORMAT_ENABLED_FORMATS,
+    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, UNIVERSAL_FORMAT_ENABLED_FORMATS,
 };
-use crate::{KernelError, KernelResult, Result};
+use crate::{KernelError, KernelResult};
 
 /// The values `delta.universalFormat.enabledFormats` may list.
 const UNIVERSAL_FORMATS: [&str; 2] = ["hudi", "iceberg"];
 
-/// Validates a table configuration that a transaction commits as Metadata: Kernel must support
-/// writing it, and it must pass the IcebergCompat V2 and V3 write checks, the UniForm
-/// configuration checks, and the row-tracking column-name checks.
-pub(super) fn validate_metadata_for_write(table_config: &TableConfiguration) -> Result<()> {
-    table_config.ensure_write_supported()?;
-    for validator in ICEBERG_COMPAT_VALIDATORS {
-        validate_iceberg_compat_if_needed(
-            table_config,
-            validator,
-            IcebergCompatValidationContext::Write,
-        )?;
-    }
-    validate_universal_format(table_config)?;
-    validate_row_tracking_column_names(table_config)?;
-    Ok(())
-}
-
 /// Requires exactly one of `icebergCompatV2` and `icebergCompatV3` to be enabled when
 /// `delta.universalFormat.enabledFormats` contains `iceberg`, and at most one whenever the property
 /// is set, and rejects values other than `iceberg` and `hudi`.
-fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<()> {
+pub(crate) fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<()> {
     let Some(value) = table_config
         .metadata()
         .configuration()
@@ -84,39 +60,6 @@ fn validate_universal_format_value(value: &str, enabled_compat_count: usize) -> 
              be enabled at the same time.",
             compat_keys.join("' and '")
         )));
-    }
-    Ok(())
-}
-
-/// Requires materialized row-tracking column names when row tracking is enabled, and rejects
-/// configured names that equal a top-level logical or physical column name, whether or not row
-/// tracking is enabled.
-fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> KernelResult<()> {
-    let configuration = table_config.metadata().configuration();
-    let row_tracking_enabled = table_config.table_properties().enable_row_tracking == Some(true);
-    let schema = table_config.logical_schema();
-    for key in [
-        MATERIALIZED_ROW_ID_COLUMN_NAME,
-        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-    ] {
-        let Some(name) = configuration.get(key) else {
-            if row_tracking_enabled {
-                return Err(KernelError::generic(format!(
-                    "Row tracking is enabled but the materialized column name `{key}` is missing."
-                )));
-            }
-            continue;
-        };
-        // Other writers resolve a physical-name annotation left over on a table with column
-        // mapping disabled too, so the annotation is resolved as in `name` mode.
-        let conflicts = |field: &StructField| {
-            field.name() == name || field.physical_name(ColumnMappingMode::Name) == name
-        };
-        if schema.fields().any(conflicts) {
-            return Err(KernelError::generic(format!(
-                "Cannot use column name '{name}' because it is reserved for internal use"
-            )));
-        }
     }
     Ok(())
 }

@@ -16,7 +16,6 @@ use url::Url;
 use uuid::Uuid;
 
 use super::TransactionBuilder;
-use super::metadata_validation::validate_metadata_for_write;
 use super::state::TransactionBuilderState;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
@@ -1166,7 +1165,7 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
-    validate_metadata_for_write(&effective_table_config)?;
+    effective_table_config.ensure_metadata_write_supported()?;
 
     let span = tracing::info_span!(
         "txn",

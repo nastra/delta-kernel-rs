@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::metadata_validation::validate_metadata_for_write;
 use crate::actions::Metadata;
 use crate::schema::SchemaRef;
 use crate::table_configuration::TableConfiguration;
@@ -45,7 +44,8 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// enables `name` mode), array and map slots without `delta.columnMapping.nested.ids` are assigned
 /// ids. Schema changes are rejected on IcebergCompat tables, so this applies to property updates.
 ///
-/// The final configuration is checked by [`validate_final_configuration`].
+/// The final configuration is checked by [`TableConfiguration::ensure_metadata_write_supported`]
+/// and [`check_no_deletion_vectors_support`].
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
     requested: Metadata,
@@ -120,7 +120,11 @@ pub(super) fn prepare_update_table_metadata(
     } else {
         TableConfiguration::try_new_with_schema(read_config, metadata, schema)?
     };
-    validate_final_configuration(&table_config)?;
+    table_config.ensure_metadata_write_supported()?;
+    // TODO: decide whether CREATE TABLE should also reject supported but inactive deletion
+    // vectors. The final protocol retains every read-protocol feature, so this also rejects
+    // deletion vectors that only the read protocol supports.
+    check_no_deletion_vectors_support(&table_config)?;
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
@@ -177,17 +181,6 @@ fn validate_transitions(
         ))),
         _ => Ok(old_mode != new_mode),
     }
-}
-
-/// Runs [`validate_metadata_for_write`] and [`check_no_deletion_vectors_support`].
-fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
-    validate_metadata_for_write(table_config)?;
-    // TODO: decide whether CREATE TABLE should also reject supported but inactive deletion
-    // vectors, then move this into `validate_metadata_for_write`. The final protocol retains every
-    // read-protocol feature, so this also rejects deletion vectors that only the read protocol
-    // supports.
-    check_no_deletion_vectors_support(table_config)?;
-    Ok(())
 }
 
 #[cfg(test)]
