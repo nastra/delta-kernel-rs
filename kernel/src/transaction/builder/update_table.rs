@@ -777,10 +777,13 @@ mod tests {
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{ColumnName, column_name};
-    use crate::schema::{DataType, StructField, schema_ref};
+    use crate::schema::{ArrayType, DataType, StructField, StructType, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
-    use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3};
+    use crate::table_properties::{
+        COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_ICEBERG_COMPAT_V2,
+        ENABLE_ICEBERG_COMPAT_V3,
+    };
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
@@ -2009,6 +2012,66 @@ mod tests {
         );
         assert_eq!(transaction.should_emit_protocol, !initially_clustered);
         assert!(!transaction.should_emit_metadata);
+        Ok(())
+    }
+
+    /// A clustering-only ALTER commits the Metadata action that preparation rewrites, here a
+    /// stale `delta.columnMapping.maxColumnId`, so the post-commit snapshot matches a reload.
+    #[test]
+    fn clustering_only_alter_emits_metadata_when_preparation_rewrites_it() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let schema = Arc::new(StructType::new_unchecked([
+            StructField::nullable("id", DataType::LONG),
+            StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
+        ]));
+        create_table(tempdir.path().to_string_lossy(), schema, "test", true)
+            .with_table_properties([
+                (COLUMN_MAPPING_MODE, "name"),
+                (ENABLE_ICEBERG_COMPAT_V2, "true"),
+            ])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+        // Commit 1 rewrites the metadata with a max column id below the assigned ids.
+        let log_dir = tempdir.path().join("_delta_log");
+        let commit_0 = std::fs::read_to_string(log_dir.join(format!("{:020}.json", 0)))
+            .map_err(KernelError::from)?;
+        let mut metadata_action: serde_json::Value = commit_0
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|action: &serde_json::Value| action.get("metaData").is_some())
+            .expect("commit 0 has a metaData action");
+        metadata_action["metaData"]["configuration"][COLUMN_MAPPING_MAX_COLUMN_ID] = "1".into();
+        std::fs::write(
+            log_dir.join(format!("{:020}.json", 1)),
+            format!("{metadata_action}\n"),
+        )
+        .map_err(KernelError::from)?;
+        let table_url = url::Url::from_directory_path(tempdir.path()).unwrap();
+        let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+        assert_eq!(
+            snapshot.table_configuration().metadata().configuration()[COLUMN_MAPPING_MAX_COLUMN_ID],
+            "1"
+        );
+
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_clustering_columns([column_name!("id")])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        assert!(transaction.should_emit_metadata);
+        let post_commit = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
+
+        let reloaded = Snapshot::builder_for(table_url).build(&engine)?;
+        assert_eq!(reloaded.version(), 2);
+        assert_eq!(
+            reloaded.table_configuration().metadata(),
+            post_commit.table_configuration().metadata()
+        );
+        assert_ne!(
+            reloaded.table_configuration().metadata().configuration()[COLUMN_MAPPING_MAX_COLUMN_ID],
+            "1"
+        );
         Ok(())
     }
 
