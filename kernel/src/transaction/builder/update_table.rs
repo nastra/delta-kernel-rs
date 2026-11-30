@@ -313,8 +313,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Invalid operation intent, including incompatible blind-append, schema, or property intent.
     /// - Unsupported table writes, schema evolution, property updates, or CDF validation failures.
     /// - A resulting table configuration that Kernel cannot write, including when only properties
-    ///   change: for example, row tracking enabled without materialized column names, or invalid
-    ///   UniForm settings.
+    ///   change: for example, row tracking enabled without materialized column names, invalid
+    ///   UniForm settings, or `icebergCompatV2` with `deletionVectors` supported.
     /// - Conflicting application ids or domain metadata, or reserved or unsupported domains.
     /// - Connector commit information that does not contain exactly one row.
     ///

@@ -115,7 +115,7 @@ commit. See [Check constraints](./check_constraints.md) for the acknowledgement.
 When the evolved schema needs a table feature that the protocol lacks, Kernel adds it and the
 commit includes a Protocol action. For example, adding a `TIMESTAMP_NTZ` column adds the
 `timestampNtz` feature. Features the table already supports are kept. See
-[`UpdateTableTransactionBuilder`](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.UpdateTableTransactionBuilder.html).
+[`UpdateTableTransactionBuilder`](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html).
 
 > [!NOTE]
 > Kernel rejects schema changes at `build()` when `icebergCompatV2`, `icebergCompatV3`, or
@@ -154,6 +154,11 @@ and value-validated. Repeated calls merge. Two entries for the same `delta.*` ke
 Feature-enabling properties (for example `delta.enableChangeDataFeed`), `delta.feature.*` signals,
 unknown `delta.*` keys, and CHECK constraints are rejected. Setting properties does not change the
 protocol. Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+
+`build()` validates the whole resulting table configuration, so a property update can fail on
+existing table state it does not touch. For example, it fails when row tracking is enabled without
+materialized column names, or when an `icebergCompatV2` table's protocol supports
+`deletionVectors`.
 
 ```rust,ignore
 let result = snapshot

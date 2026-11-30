@@ -53,7 +53,8 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// - When column mapping and IcebergCompat V2 or V3 are enabled, array and map slots without
 ///   `delta.columnMapping.nested.ids` are assigned ids.
 ///
-/// The final configuration must be writable by Kernel and pass the IcebergCompat write checks, the
+/// The final configuration must be writable by Kernel and pass the IcebergCompat write checks
+/// (including the rejection of `deletionVectors` support on `icebergCompatV2` tables), the
 /// row-tracking column-name checks, and the UniForm configuration checks.
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
@@ -116,8 +117,8 @@ pub(super) fn prepare_update_table_metadata(
     })
 }
 
-/// Reads a boolean table property case-insensitively, as other Delta implementations do, so that a
-/// value such as `TRUE` cannot slip past the transition checks.
+/// Reads a boolean table property case-insensitively, so that a value such as `TRUE` cannot slip
+/// past the transition checks.
 fn is_property_true(configuration: &HashMap<String, String>, key: &str) -> bool {
     configuration
         .get(key)
@@ -185,8 +186,9 @@ fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()>
             IcebergCompatValidationContext::Write,
         )?;
     }
-    // The final protocol retains every feature of the read protocol, so this also rejects
-    // deletion vectors that only the read protocol supports.
+    // Only metadata updates run this check; CREATE TABLE still accepts inactive deletion vectors
+    // (upstream #3225). The final protocol retains every feature of the read protocol, so this also
+    // rejects deletion vectors that only the read protocol supports.
     check_no_deletion_vectors_support(table_config)?;
     validate_universal_format(table_config.metadata().configuration())?;
     validate_row_tracking_column_names(table_config)?;

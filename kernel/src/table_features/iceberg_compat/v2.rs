@@ -27,9 +27,7 @@ const V2_CHECKS: &[IcebergCompatCheck] = &[
 /// Rejects an `icebergCompatV2` table whose protocol supports `deletionVectors`, even when
 /// `delta.enableDeletionVectors` is not `true`. This is stricter than the protocol, which only
 /// requires deletion vectors to be inactive: files written while deletion vectors were enabled may
-/// still carry them. Updates that commit a Protocol or Metadata action run this check. CREATE TABLE
-/// does not: it only rejects `delta.enableDeletionVectors=true`, so a new table may support
-/// inactive deletion vectors.
+/// still carry them.
 pub(crate) fn check_no_deletion_vectors_support(tc: &TableConfiguration) -> KernelResult<()> {
     if tc.is_feature_enabled(&TableFeature::IcebergCompatV2)
         && tc.is_feature_supported(&TableFeature::DeletionVectors)
