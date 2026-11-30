@@ -158,6 +158,15 @@ fn struct_in(data_type: &DataType) -> &StructType {
     }
 }
 
+/// Returns `field` with its struct fields replaced by `fields(current fields)`.
+fn with_nested_fields(
+    mut field: StructField,
+    fields: impl FnOnce(&StructType) -> Vec<StructField>,
+) -> StructField {
+    field.data_type = with_fields(fields(struct_in(field.data_type()))).into();
+    field
+}
+
 /// Returns the fields of `schema` followed by `added`.
 fn appended(schema: &StructType, added: StructField) -> Vec<StructField> {
     schema.fields().cloned().chain([added]).collect()
@@ -583,6 +592,14 @@ type SchemaEdit = fn(&StructType) -> Vec<StructField>;
     ),
     "Cannot add field 'inner' under 's' with Kernel-managed metadata 'parquet.field.id'"
 )]
+#[case::new_field_with_other_parquet_field_key(
+    |s: &StructType| appended(
+        s,
+        StructField::nullable("new", DataType::STRING)
+            .add_metadata([("parquet.field.custom", MetadataValue::Number(1))]),
+    ),
+    "Cannot add field 'new' with Kernel-managed metadata 'parquet.field.custom'"
+)]
 #[case::change_physical_name(
     |s: &StructType| vec![
         field(s, "id"),
@@ -902,6 +919,11 @@ type BuilderEdit = fn(UpdateTableTransactionBuilder, SchemaRef) -> UpdateTableTr
 #[case::replace_then_set_nullable(|b: UpdateTableTransactionBuilder, s: SchemaRef| {
     b.with_updated_schema(s).set_nullable(column_name!("id"))
 })]
+#[case::conflict_survives_a_later_add(|b: UpdateTableTransactionBuilder, s: SchemaRef| {
+    b.with_updated_schema(s)
+        .add_column(StructField::nullable("new", DataType::STRING))
+        .add_column(StructField::nullable("new2", DataType::STRING))
+})]
 #[case::conflict_survives_a_later_replace(|b: UpdateTableTransactionBuilder, s: SchemaRef| {
     b.add_column(StructField::nullable("new", DataType::STRING))
         .with_updated_schema(s.clone())
@@ -1047,18 +1069,6 @@ async fn updated_schema_renames_a_field_to_the_name_of_a_dropped_field() -> delt
     Ok(())
 }
 
-/// Returns the struct field `field` holding the fields `fields` builds from its current ones.
-fn with_nested_fields(
-    mut field: StructField,
-    fields: impl FnOnce(&StructType) -> Vec<StructField>,
-) -> StructField {
-    let DataType::Struct(struct_type) = field.data_type() else {
-        panic!("{} is a struct", field.name());
-    };
-    field.data_type = with_fields(fields(struct_type)).into();
-    field
-}
-
 fn collated(name: &str) -> StructField {
     StructField::nullable(name, DataType::STRING).add_metadata([(
         "__COLLATIONS",
@@ -1070,22 +1080,15 @@ fn collated(name: &str) -> StructField {
 /// a collated field `c`.
 fn collated_table() -> delta_kernel::Result<(
     tempfile::TempDir,
+    String,
     Arc<DefaultEngine<TokioBackgroundExecutor>>,
     SnapshotRef,
 )> {
-    let (temp_dir, table_path, engine) = test_table_setup()?;
     let schema = with_fields([
         collated("s"),
         StructField::nullable("outer", with_fields([collated("c")])),
     ]);
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        Arc::new(schema),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
-    Ok((temp_dir, engine, snapshot))
+    column_mapping_table(Arc::new(schema), &[])
 }
 
 #[rstest]
@@ -1102,7 +1105,7 @@ async fn updated_schema_rejects_renaming_a_collated_field(
     #[case] edit: SchemaEdit,
     #[case] renamed: &str,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, engine, snapshot) = collated_table()?;
+    let (_temp_dir, _, engine, snapshot) = collated_table()?;
     assert_update_rejected(
         &snapshot,
         engine.as_ref(),
@@ -1117,7 +1120,7 @@ async fn updated_schema_rejects_renaming_a_collated_field(
 #[tokio::test]
 async fn updated_schema_drops_a_nested_collated_field_and_readds_it_without_collation()
 -> delta_kernel::Result<()> {
-    let (_temp_dir, engine, snapshot) = collated_table()?;
+    let (_temp_dir, _, engine, snapshot) = collated_table()?;
     let schema = snapshot.schema();
     let dropped = update_schema(
         &snapshot,
@@ -1191,11 +1194,7 @@ fn with_address_fields(
     schema: &StructType,
     fields: impl FnOnce(&StructType) -> Vec<StructField>,
 ) -> Vec<StructField> {
-    let mut address = field(schema, "address");
-    let DataType::Struct(address_type) = address.data_type() else {
-        panic!("address is a struct");
-    };
-    address.data_type = with_fields(fields(address_type)).into();
+    let address = with_nested_fields(field(schema, "address"), fields);
     map_field(schema, "address", |_| address.clone())
 }
 
