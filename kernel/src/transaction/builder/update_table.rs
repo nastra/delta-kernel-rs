@@ -321,21 +321,19 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// [`add_column`](Self::add_column), `build()` adds any table feature the new schema requires.
     /// The schema can be combined with property changes in the same transaction.
     ///
-    /// [`build`](Self::build) rejects the update if the table does not use column mapping, or if
-    /// the schema has no columns, tightens nullability, changes a field's type, moves a field to a
-    /// different parent struct, drops or renames a partition column or a column listed in the
-    /// final `delta.dataSkippingStatsColumns`, drops a clustering column, renames a collated
-    /// field, adds a non-nullable field (at any nesting depth), a field with a default value, a
-    /// field with generation or identity metadata, or a field with Kernel-managed metadata such as
-    /// `delta.typeChanges` or `parquet.field.id`, or changes protocol-defined field metadata such
-    /// as generation expressions, invariants, or defaults. It cannot be combined with
+    /// The table must use column mapping. [`build`](Self::build) rejects any other change,
+    /// including:
+    /// - type changes, nullability tightening, and moves to a different parent;
+    /// - new fields that are non-nullable at any depth, or that carry a default value, generation
+    ///   or identity metadata, or Kernel-managed metadata;
+    /// - changes to protocol-defined field metadata, such as generation expressions or defaults;
+    /// - dropping or renaming a partition column or a `delta.dataSkippingStatsColumns` column,
+    ///   dropping a clustering column, or renaming a collated field.
+    ///
+    /// It also rejects tables with `icebergCompatV2` or `icebergCompatV3`, `allowColumnDefaults`,
+    /// generated columns, or CHECK constraints, and it cannot be combined with
     /// [`add_column`](Self::add_column), [`add_column_at`](Self::add_column_at), or
     /// [`set_nullable`](Self::set_nullable) in the same transaction.
-    ///
-    /// Unlike Delta Kernel Java, `build()` also rejects any schema update on a table with
-    /// `icebergCompatV2` or `icebergCompatV3` enabled, with `allowColumnDefaults` enabled, or with
-    /// generated columns. Kernel cannot yet maintain the nested Iceberg field IDs, default values,
-    /// or generation expressions of those tables when their schema changes.
     pub fn with_updated_schema(mut self, schema: SchemaRef) -> Self {
         self.local_state.schema_change = match self.local_state.schema_change {
             None | Some(SchemaChange::Replace(_)) => Some(SchemaChange::Replace(schema)),
@@ -627,9 +625,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
     })
 }
 
-/// Rejects tables whose schema Kernel cannot evolve yet. The evolved metadata is validated by
-/// [`prepare_update_table_metadata`], which first derives the protocol features the evolved schema
-/// requires.
+/// Rejects schema changes on tables whose Iceberg field IDs, column defaults, or generation
+/// expressions Kernel cannot maintain across a schema change.
 fn ensure_schema_changes_supported(table_config: &TableConfiguration) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
