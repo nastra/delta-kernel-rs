@@ -43,12 +43,16 @@ type IcebergCompatCheckFn = fn(&TableConfiguration) -> KernelResult<()>;
 pub(crate) enum IcebergCompatValidationContext {
     TableConfiguration,
     Write,
+    /// A write that commits Metadata to an existing table. Runs the write checks and the
+    /// update-only checks.
+    MetadataUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IcebergCompatCheckMode {
     Always,
     WriteOnly,
+    MetadataUpdateOnly,
 }
 
 /// A single invariant that must hold when an icebergCompat version is enabled.
@@ -72,9 +76,23 @@ impl IcebergCompatCheck {
         }
     }
 
+    /// Runs only when a transaction commits Metadata to an existing table.
+    pub(super) const fn metadata_update_only(check: IcebergCompatCheckFn) -> Self {
+        Self {
+            mode: IcebergCompatCheckMode::MetadataUpdateOnly,
+            check,
+        }
+    }
+
     fn runs_in(&self, context: IcebergCompatValidationContext) -> bool {
-        self.mode == IcebergCompatCheckMode::Always
-            || context == IcebergCompatValidationContext::Write
+        use IcebergCompatValidationContext as Context;
+        match self.mode {
+            IcebergCompatCheckMode::Always => true,
+            IcebergCompatCheckMode::WriteOnly => {
+                matches!(context, Context::Write | Context::MetadataUpdate)
+            }
+            IcebergCompatCheckMode::MetadataUpdateOnly => context == Context::MetadataUpdate,
+        }
     }
 }
 

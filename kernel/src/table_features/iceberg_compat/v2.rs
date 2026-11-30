@@ -22,16 +22,21 @@ const V2_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_v2_supported_types),
     IcebergCompatCheck::always(check_no_legacy_nested_ids),
     IcebergCompatCheck::write_only(iceberg_compat_v2_type_changes_validation),
+    // TODO: decide whether CREATE TABLE should also reject supported but inactive deletion
+    // vectors, and make this `write_only` if so.
+    IcebergCompatCheck::metadata_update_only(check_no_deletion_vectors_support),
 ];
 
 /// Rejects an `icebergCompatV2` table whose protocol supports `deletionVectors`, even when
 /// `delta.enableDeletionVectors` is not `true`. This is stricter than the protocol, which only
 /// requires deletion vectors to be inactive: files written while deletion vectors were enabled may
 /// still carry them.
-pub(crate) fn check_no_deletion_vectors_support(tc: &TableConfiguration) -> KernelResult<()> {
-    if tc.is_feature_enabled(&TableFeature::IcebergCompatV2)
-        && tc.is_feature_supported(&TableFeature::DeletionVectors)
-    {
+///
+/// Runs only for Metadata updates to an existing table; CREATE TABLE accepts this state. The final
+/// protocol of an update retains every read-protocol feature, so this also rejects deletion vectors
+/// that only the read protocol supports.
+fn check_no_deletion_vectors_support(tc: &TableConfiguration) -> KernelResult<()> {
+    if tc.is_feature_supported(&TableFeature::DeletionVectors) {
         return Err(KernelError::unsupported(format!(
             "Table features [{}] are incompatible with {}.",
             TableFeature::DeletionVectors,

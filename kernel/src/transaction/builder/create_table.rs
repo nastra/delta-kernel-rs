@@ -26,7 +26,7 @@ use crate::schema::{
     DataType, SchemaRef, StructType, normalize_column_names_to_schema_casing,
     schema_contains_non_null_fields,
 };
-use crate::table_configuration::TableConfiguration;
+use crate::table_configuration::{MetadataWrite, TableConfiguration};
 use crate::table_features::{
     ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX, SET_TABLE_FEATURE_SUPPORTED_VALUE,
     TableFeature, add_feature_to_lists, add_schema_required_features,
@@ -1165,7 +1165,7 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
-    effective_table_config.ensure_metadata_write_supported()?;
+    effective_table_config.ensure_metadata_write_supported(MetadataWrite::CreateTable)?;
 
     let span = tracing::info_span!(
         "txn",

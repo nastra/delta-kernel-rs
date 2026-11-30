@@ -303,6 +303,14 @@ fn validate_partition_columns(metadata: &Metadata, logical_schema: &StructType) 
     Ok(())
 }
 
+/// The kind of transaction that commits Metadata, for
+/// [`TableConfiguration::ensure_metadata_write_supported`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataWrite {
+    CreateTable,
+    UpdateTable,
+}
+
 /// Holds all the configuration for a table at a specific version. This includes the supported
 /// reader and writer features, table properties, schema, version, and table root. This can be used
 /// to check whether a table supports a feature or has it enabled. For example, deletion vector
@@ -1326,16 +1334,16 @@ impl TableConfiguration {
     }
 
     /// Checks a configuration that a transaction commits as Metadata: Kernel must support writing
-    /// it, and it must pass the IcebergCompat V2 and V3 write checks, the UniForm configuration
-    /// checks, and the row-tracking column-name checks.
-    pub(crate) fn ensure_metadata_write_supported(&self) -> Result<()> {
+    /// it, and it must pass the IcebergCompat V2 and V3 checks for `write`, the UniForm
+    /// configuration checks, and the row-tracking column-name checks.
+    pub(crate) fn ensure_metadata_write_supported(&self, write: MetadataWrite) -> Result<()> {
         self.ensure_write_supported()?;
+        let context = match write {
+            MetadataWrite::CreateTable => IcebergCompatValidationContext::Write,
+            MetadataWrite::UpdateTable => IcebergCompatValidationContext::MetadataUpdate,
+        };
         for validator in ICEBERG_COMPAT_VALIDATORS {
-            validate_iceberg_compat_if_needed(
-                self,
-                validator,
-                IcebergCompatValidationContext::Write,
-            )?;
+            validate_iceberg_compat_if_needed(self, validator, context)?;
         }
         validate_universal_format(self)?;
         self.validate_row_tracking_column_names()?;

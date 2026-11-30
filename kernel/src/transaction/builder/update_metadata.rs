@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use crate::actions::Metadata;
 use crate::schema::SchemaRef;
-use crate::table_configuration::TableConfiguration;
+use crate::table_configuration::{MetadataWrite, TableConfiguration};
 use crate::table_features::{
     ColumnMappingMode, TableFeature, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_to_existing_fields, assign_missing_nested_ids,
-    check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
-    get_column_mapping_mode_from_properties,
+    ensure_domain_metadata_dependency, get_column_mapping_mode_from_properties,
 };
 use crate::table_properties::{
     COLUMN_MAPPING_MAX_COLUMN_ID, ENABLE_ICEBERG_COMPAT_V3, TableProperties,
@@ -44,8 +43,7 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// enables `name` mode), array and map slots without `delta.columnMapping.nested.ids` are assigned
 /// ids. Schema changes are rejected on IcebergCompat tables, so this applies to property updates.
 ///
-/// The final configuration is checked by [`TableConfiguration::ensure_metadata_write_supported`]
-/// and [`check_no_deletion_vectors_support`].
+/// The final configuration is checked by [`TableConfiguration::ensure_metadata_write_supported`].
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
     requested: Metadata,
@@ -120,11 +118,7 @@ pub(super) fn prepare_update_table_metadata(
     } else {
         TableConfiguration::try_new_with_schema(read_config, metadata, schema)?
     };
-    table_config.ensure_metadata_write_supported()?;
-    // TODO: decide whether CREATE TABLE should also reject supported but inactive deletion
-    // vectors. The final protocol retains every read-protocol feature, so this also rejects
-    // deletion vectors that only the read protocol supports.
-    check_no_deletion_vectors_support(&table_config)?;
+    table_config.ensure_metadata_write_supported(MetadataWrite::UpdateTable)?;
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
