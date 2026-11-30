@@ -297,8 +297,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // Whether to emit a Protocol action. True for CREATE TABLE and for updates that add table
     // features.
     should_emit_protocol: bool,
-    // Whether to emit a Metadata action. True for CREATE TABLE, staged schema or property
-    // changes, and updates whose preparation rewrites the metadata; false otherwise.
+    // Emit a Metadata action: CREATE TABLE, or an update whose metadata differs from the read
+    // snapshot or whose request forces one.
     should_emit_metadata: bool,
     committer: Box<dyn Committer>,
     operation: CommitOperation,
@@ -349,9 +349,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // exclusive, so a single field makes staging both unrepresentable.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     manifest_write: Option<ManifestWrite>,
-    // Clustering columns from domain metadata. Only populated if the ClusteredTable feature is
-    // enabled. Used for determining which columns require statistics collection. Expected to be
-    // physical column names.
+    // Physical clustering columns this transaction commits: the requested columns for a clustering
+    // change, otherwise the snapshot's; `None` if unclustered. Drives forced stats collection.
     physical_clustering_columns: Option<Vec<ColumnName>>,
     // PhantomType marker for transaction state (UpdateTable or CreateTable).
     // Zero-sized; only affects the type system.

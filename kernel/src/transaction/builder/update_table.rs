@@ -41,8 +41,9 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// # Schema changes
 ///
 /// Use **ALTER TABLE** for a standalone metadata change without changing table data, such as
-/// adding a nullable column or setting table properties without writing data files. Select
-/// [`UpdateTableOperation::AlterTable`].
+/// adding a nullable column, setting table properties, or changing clustering columns with
+/// [`with_clustering_columns`](UpdateTableTransactionBuilder::with_clustering_columns), without
+/// writing data files. Select [`UpdateTableOperation::AlterTable`].
 ///
 /// Use **schema evolution during a write** to change the schema while writing or rewriting data
 /// files in the same transaction. Select the data operation, such as
@@ -299,7 +300,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// ones.
     ///
     /// Existing files are not rewritten or checked for statistics on the new columns; files
-    /// written from this transaction on collect statistics for them.
+    /// written from this transaction on collect statistics for them. The commit also includes a
+    /// Metadata action if preparing the table configuration rewrites the metadata, for example a
+    /// stale `delta.columnMapping.maxColumnId`.
     ///
     /// [`build`](Self::build) rejects partitioned tables, blind appends, columns that do not
     /// resolve, duplicate columns, and columns whose type does not support min/max statistics.

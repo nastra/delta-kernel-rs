@@ -1202,8 +1202,6 @@ mod tests {
     };
     use crate::{Error, KernelError, Result};
 
-    /// Test-only helper for clustering support during table creation.
-    ///
     /// Validates clustering columns, selects `ClusteredTable` and its `DomainMetadata` dependency,
     /// and creates the domain metadata action.
     fn validate_clustering_and_make_domain_metadata(

@@ -220,14 +220,11 @@ let result = snapshot
     .commit(&engine)?;
 ```
 
-An empty list clears the clustering columns. Calling the method on an unclustered table, even with
-an empty list, enables clustering. If the protocol lacks the `clustering` and `domainMetadata` table
-features, Kernel adds them and the commit includes a Protocol action (a legacy protocol is upgraded
-to table features). Features are never removed. Unlike Spark's `ALTER TABLE ... CLUSTER BY NONE`,
-which leaves an unclustered table unchanged, an empty list here still enables clustering.
-Partitioned tables cannot be clustered. See the
+An empty list clears the clustering columns. Unlike Spark's `ALTER TABLE ... CLUSTER BY NONE`,
+calling the method on an unclustered table, even with an empty list, enables clustering, and the
+commit adds any table features it requires. Partitioned tables cannot be clustered. See the
 [`with_clustering_columns` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html#method.with_clustering_columns)
-for validation rules.
+for the full contract.
 
 ## What's next
 
