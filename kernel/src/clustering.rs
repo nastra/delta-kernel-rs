@@ -136,6 +136,9 @@ pub(crate) fn resolve_physical_clustering_columns(
     logical_columns: &[ColumnName],
     column_mapping_mode: ColumnMappingMode,
 ) -> KernelResult<Vec<ColumnName>> {
+    // Normalize clustering column names to match schema casing. This allows users
+    // to specify clustering columns case-insensitively (e.g. schema has columns
+    // "A", "B", "C" and user clusters by "c", "a").
     let normalized = normalize_column_names_to_schema_casing(schema, logical_columns);
     validate_clustering_columns(schema, &normalized)?;
     normalized
