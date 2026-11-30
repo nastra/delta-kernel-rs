@@ -230,21 +230,25 @@ fn v2_create_table_allows_supported_inactive_deletion_vectors() -> KernelResult<
 /// CREATE runs the IcebergCompat write checks: a recorded type change Iceberg cannot express is
 /// rejected, and one it can express is accepted.
 #[rstest]
-#[case::v2_rejects("delta.enableIcebergCompatV2", "double", Some("icebergCompatV2"))]
-#[case::v3_rejects("delta.enableIcebergCompatV3", "double", Some("icebergCompatV3"))]
-#[case::v2_accepts_long("delta.enableIcebergCompatV2", "long", None)]
-#[case::v3_accepts_long("delta.enableIcebergCompatV3", "long", None)]
+#[case::v2_rejects(
+    "delta.enableIcebergCompatV2",
+    DataType::DOUBLE,
+    Some("icebergCompatV2")
+)]
+#[case::v3_rejects(
+    "delta.enableIcebergCompatV3",
+    DataType::DOUBLE,
+    Some("icebergCompatV3")
+)]
+#[case::v2_accepts_long("delta.enableIcebergCompatV2", DataType::LONG, None)]
+#[case::v3_accepts_long("delta.enableIcebergCompatV3", DataType::LONG, None)]
 fn create_table_validates_iceberg_compat_type_changes(
     #[case] compat_key: &str,
-    #[case] to_type: &str,
+    #[case] data_type: DataType,
     #[case] rejecting_feature: Option<&str>,
 ) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let data_type = if to_type == "long" {
-        DataType::LONG
-    } else {
-        DataType::DOUBLE
-    };
+    let to_type = data_type.to_string();
     let widened = StructField::nullable("value", data_type).add_metadata([(
         ColumnMetadataKey::TypeChanges.as_ref(),
         MetadataValue::Other(json!([{
@@ -259,14 +263,10 @@ fn create_table_validates_iceberg_compat_type_changes(
         .with_table_properties([(compat_key, "true"), ("delta.enableTypeWidening", "true")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
     match rejecting_feature {
-        Some(feature) => {
-            let err = result.expect_err("CREATE should reject the type change");
-            assert!(
-                err.to_string()
-                    .contains(&format!("{feature} does not support type change")),
-                "unexpected error: {err}",
-            );
-        }
+        Some(feature) => assert_result_error_with_message(
+            result,
+            &format!("{feature} does not support type change"),
+        ),
         None => {
             result
                 .unwrap()
