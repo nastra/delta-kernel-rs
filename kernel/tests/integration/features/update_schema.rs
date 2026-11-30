@@ -15,7 +15,7 @@ use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema_ref,
 };
-use delta_kernel::snapshot::Snapshot;
+use delta_kernel::snapshot::{ChecksumWriteResult, Snapshot};
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
@@ -1536,14 +1536,15 @@ async fn updated_schema_adds_and_drops_fields_inside_retained_containers(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn renamed_column_reads_across_versions(
-    #[values(false, true)] checkpoint_after_rename: bool,
+    #[values("name", "id")] cm_mode: &str,
+    #[values("commits_only", "checkpoint", "crc_before_rename")] log_state: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot = create(
         &table_path,
         engine.as_ref(),
         flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
+        &[("delta.columnMapping.mode", cm_mode)],
         None,
     )?;
     let batch = batch_from_json(
@@ -1552,6 +1553,12 @@ async fn renamed_column_reads_across_versions(
 {"id": 2, "name": "b", "zip": "z2"}"#,
     );
     let written = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    // Kernel cannot write a CRC for an ALTER TABLE commit, so the CRC-backed load reads the CRC of
+    // the version before the rename and replays the rename commit on top of it.
+    if log_state == "crc_before_rename" {
+        let (result, _) = written.write_checksum(engine.as_ref())?;
+        assert_eq!(result, ChecksumWriteResult::Written);
+    }
     let schema = written.schema();
     let renamed = with_fields([
         field(&schema, "id"),
@@ -1559,7 +1566,7 @@ async fn renamed_column_reads_across_versions(
         field(&schema, "zip"),
     ]);
     let committed = update_schema(&written, engine.as_ref(), renamed)?;
-    if checkpoint_after_rename {
+    if log_state == "checkpoint" {
         committed.checkpoint(engine.as_ref(), None)?;
     }
 
