@@ -141,6 +141,16 @@ fn field(schema: &StructType, name: &str) -> StructField {
     schema.field(name).unwrap().clone()
 }
 
+/// Returns the struct `data_type` is, or the struct nested in its array elements or map values.
+fn struct_in(data_type: &DataType) -> &StructType {
+    match data_type {
+        DataType::Struct(struct_type) => struct_type,
+        DataType::Array(array) => struct_in(array.element_type()),
+        DataType::Map(map) => struct_in(map.value_type()),
+        other => panic!("no struct in {other}"),
+    }
+}
+
 /// Returns the fields of `schema` followed by `added`.
 fn appended(schema: &StructType, added: StructField) -> Vec<StructField> {
     schema.fields().cloned().chain([added]).collect()
@@ -271,16 +281,9 @@ async fn updated_schema_changes_nested_fields_preserving_identity() -> delta_ker
     let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
     let old_schema = snapshot.schema();
     let old_address = field(&old_schema, "address");
-    let DataType::Struct(old_address_type) = old_address.data_type() else {
-        panic!("address is a struct");
-    };
+    let old_address_type = struct_in(old_address.data_type());
     let old_tags = field(&old_schema, "tags");
-    let DataType::Array(old_tags_type) = old_tags.data_type() else {
-        panic!("tags is an array");
-    };
-    let DataType::Struct(old_tag_type) = old_tags_type.element_type() else {
-        panic!("tags holds structs");
-    };
+    let old_tag_type = struct_in(old_tags.data_type());
 
     // Drop `address.zip`, rename and relax `address.city`, add `address.street`, and rename and
     // relax `tags.element.weight`.
@@ -320,12 +323,8 @@ async fn updated_schema_changes_nested_fields_preserving_identity() -> delta_ker
         street.column_mapping_id(),
         Some(max_column_id(&snapshot) + 1)
     );
-    let DataType::Array(new_tags) = field(&schema, "tags").data_type().clone() else {
-        panic!("tags is an array");
-    };
-    let DataType::Struct(new_tag) = new_tags.element_type() else {
-        panic!("tags holds structs");
-    };
+    let new_tags = field(&schema, "tags");
+    let new_tag = struct_in(new_tags.data_type());
     assert_same_identity(&field(old_tag_type, "weight"), &field(new_tag, "score"));
     assert!(field(new_tag, "score").is_nullable());
 
@@ -846,13 +845,10 @@ async fn updated_schema_renames_and_reorders_fields_in_a_map_value_struct()
         None,
     )?;
     let map_value_fields = |schema: &StructType| -> Vec<StructField> {
-        let DataType::Map(map) = field(schema, "m").data_type().clone() else {
-            panic!("m is a map");
-        };
-        let DataType::Struct(value) = map.value_type().clone() else {
-            panic!("the map value is a struct");
-        };
-        value.fields().cloned().collect()
+        struct_in(field(schema, "m").data_type())
+            .fields()
+            .cloned()
+            .collect()
     };
     let current = map_value_fields(&snapshot.schema());
     // Rename `a` to `alpha` and move it after `b`.
@@ -1131,10 +1127,7 @@ async fn updated_schema_drops_a_nested_collated_field_and_readds_it_without_coll
         ]),
     )?;
     let outer = field(&readded.schema(), "outer");
-    let DataType::Struct(outer) = outer.data_type() else {
-        panic!("outer is a struct");
-    };
-    let c = outer.field("c").unwrap();
+    let c = field(struct_in(outer.data_type()), "c");
     assert!(
         c.get_config_value(&ColumnMetadataKey::Collations).is_none(),
         "{c:?}"
@@ -2030,15 +2023,7 @@ async fn updated_schema_keeps_kernel_managed_metadata_of_nested_retained_fields(
             "s" => schema
                 .field_at_path(&["s".to_string(), "i".to_string()])
                 .clone(),
-            _ => {
-                let DataType::Array(array) = field(&schema, "arr").data_type().clone() else {
-                    panic!("arr is an array");
-                };
-                let DataType::Struct(element) = array.element_type().clone() else {
-                    panic!("arr holds structs");
-                };
-                field(&element, "i")
-            }
+            _ => field(struct_in(field(&schema, "arr").data_type()), "i"),
         };
         assert_eq!(
             i.get_config_value(&ColumnMetadataKey::TypeChanges),
