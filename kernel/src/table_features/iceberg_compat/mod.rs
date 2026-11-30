@@ -41,7 +41,10 @@ type IcebergCompatCheckFn = fn(&TableConfiguration) -> KernelResult<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IcebergCompatValidationContext {
+    /// Loading a table configuration. Runs only the `always` checks.
     TableConfiguration,
+    /// CREATE TABLE's final configuration, and the read snapshot of every update-table
+    /// transaction, data-only writes included. Runs the write checks.
     Write,
     /// A write that commits Metadata to an existing table. Runs the write checks and the
     /// update-only checks.

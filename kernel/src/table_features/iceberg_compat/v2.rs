@@ -23,7 +23,8 @@ const V2_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_no_legacy_nested_ids),
     IcebergCompatCheck::write_only(iceberg_compat_v2_type_changes_validation),
     // TODO: decide whether CREATE TABLE should also reject supported but inactive deletion
-    // vectors, and make this `write_only` if so.
+    // vectors. `write_only` alone would not do: the `Write` context also validates the read
+    // snapshot of every update, so it would also reject appends to such tables.
     IcebergCompatCheck::metadata_update_only(check_no_deletion_vectors_support),
 ];
 
