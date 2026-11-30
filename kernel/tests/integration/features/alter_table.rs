@@ -11,6 +11,8 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Scalar, column_name};
+use delta_kernel::object_store::DynObjectStore;
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema, schema_ref, try_schema,
@@ -28,6 +30,7 @@ use test_utils::{
     read_actions_from_commit, test_read, test_table_setup, test_table_setup_mt,
     write_batch_to_table,
 };
+use url::Url;
 
 fn simple_schema() -> SchemaRef {
     schema_ref! {
@@ -38,6 +41,24 @@ fn simple_schema() -> SchemaRef {
 
 fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
+}
+
+/// Writes commit 0 with `protocol` and a Metadata action holding `schema` and `configuration`, both
+/// JSON. Used for table states that CREATE TABLE does not produce.
+async fn write_raw_v0(
+    store: &DynObjectStore,
+    table_url: &Url,
+    protocol: &str,
+    schema: &StructType,
+    configuration: &str,
+) {
+    let schema = serde_json::to_string(&serde_json::to_string(schema).unwrap()).unwrap();
+    let v0 = format!(
+        r#"{{"protocol":{protocol}}}
+{{"metaData":{{"id":"raw-v0","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{configuration},"createdTime":1700000000000}}}}
+"#
+    );
+    add_commit(table_url.as_str(), store, 0, v0).await.unwrap();
 }
 
 #[rstest]
@@ -909,18 +930,14 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
     #[values(false, true)] checkpoint: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let schema = serde_json::to_string(
-        &serde_json::to_string(simple_schema().as_ref()).map_err(KernelError::from)?,
+    write_raw_v0(
+        &LocalFileSystem::new(),
+        &Url::from_directory_path(&table_path).unwrap(),
+        r#"{"minReaderVersion":1,"minWriterVersion":2}"#,
+        &simple_schema(),
+        "{}",
     )
-    .unwrap();
-    let v0 = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
-{{"metaData":{{"id":"alter-legacy-protocol","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{{}},"createdTime":1700000000000}}}}
-"#
-    );
-    let log_dir = std::path::Path::new(&table_path).join("_delta_log");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    std::fs::write(log_dir.join("00000000000000000000.json"), v0).unwrap();
+    .await;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let added_type = added.data_type().clone();
 
@@ -2180,18 +2197,15 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
         (StructField::nullable("value", DataType::INTEGER)
             .add_metadata([("delta.columnMapping.id", MetadataValue::Number(2))])),
     };
-    let escaped =
-        serde_json::to_string(&serde_json::to_string(&stale_schema).map_err(KernelError::from)?)
-            .unwrap();
     // v0 written directly to bypass create_table validation (which strips stale annotations).
-    let v0 = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
-{{"metaData":{{"id":"alter-stale-cm","format":{{"provider":"parquet","options":{{}}}},"schemaString":{escaped},"partitionColumns":[],"configuration":{{}},"createdTime":1700000000000}}}}
-"#
-    );
-    add_commit(table_url.as_str(), store.as_ref(), 0, v0)
-        .await
-        .unwrap();
+    write_raw_v0(
+        store.as_ref(),
+        &table_url,
+        r#"{"minReaderVersion":1,"minWriterVersion":2}"#,
+        &stale_schema,
+        "{}",
+    )
+    .await;
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     snapshot
@@ -2404,17 +2418,15 @@ async fn property_only_alter_validates_row_tracking_configuration(
     #[case] expected_error: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("alter_row_tracking_names", None);
-    let schema =
-        serde_json::to_string(&serde_json::to_string(simple_schema().as_ref()).unwrap()).unwrap();
     // v0 written directly: CREATE TABLE always fills both materialized names.
-    let v0 = format!(
-        r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}}}}
-{{"metaData":{{"id":"alter-row-tracking","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{configuration},"createdTime":1700000000000}}}}
-"#
-    );
-    add_commit(table_url.as_str(), store.as_ref(), 0, v0)
-        .await
-        .unwrap();
+    write_raw_v0(
+        store.as_ref(),
+        &table_url,
+        r#"{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}"#,
+        &simple_schema(),
+        configuration,
+    )
+    .await;
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
 
     let result = snapshot
