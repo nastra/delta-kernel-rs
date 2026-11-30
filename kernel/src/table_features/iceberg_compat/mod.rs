@@ -11,7 +11,7 @@ pub(crate) mod v3;
 pub(crate) mod v4;
 
 use crate::schema::PrimitiveType::{Byte, Decimal, Double, Float, Integer, Long, Short};
-use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField};
+use crate::schema::{ColumnMetadataKey, DataType, StructField, TypeChange};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -222,13 +222,6 @@ impl<'a> SchemaTransform<'a> for LegacyNestedIdsVisitor {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TypeChange {
-    from_type: DataType,
-    to_type: DataType,
-}
-
 /// The widenings legal under Iceberg V2, and therefore under `icebergCompatV1`/`V2`.
 /// `icebergCompatV3` currently also permits exactly this set; if V3 ever allows additional
 /// widenings those must be added separately, not by expanding this list.
@@ -254,21 +247,13 @@ struct TypeChangesValidator {
 impl TypeChangesValidator {
     fn validate_field_type_changes(&self, field: &StructField) -> KernelResult<()> {
         let type_changes_key = ColumnMetadataKey::TypeChanges.as_ref();
-        let Some(metadata) = field.metadata().get(type_changes_key) else {
-            return Ok(());
-        };
         let path = self.path.join(".");
-        let MetadataValue::Other(value) = metadata else {
-            return Err(KernelError::schema(format!(
-                "Field '{path}' has a non-array `{type_changes_key}` annotation: \
-                 {metadata}"
-            )));
-        };
-        let type_changes: Vec<TypeChange> = serde_json::from_value(value.clone()).map_err(|e| {
-            KernelError::schema(format!(
-                "Field '{path}' has an invalid `{type_changes_key}` annotation: {e}"
-            ))
-        })?;
+        let type_changes: Vec<TypeChange> =
+            serde_json::from_value(field.type_change_history(&path)?.into()).map_err(|e| {
+                KernelError::schema(format!(
+                    "Field '{path}' has an invalid `{type_changes_key}` annotation: {e}"
+                ))
+            })?;
         for type_change in type_changes {
             if !is_iceberg_allowed_type_change(&type_change.from_type, &type_change.to_type) {
                 return Err(KernelError::schema(format!(

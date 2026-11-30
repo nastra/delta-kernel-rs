@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use crate::schema::{
-    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, StructType,
+    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, StructType, TypeChange,
 };
 use crate::table_features::is_iceberg_allowed_type_change;
 use crate::utils::require;
@@ -70,15 +70,6 @@ pub(super) fn validate_partition_column_type_changes<'a>(
     Ok(())
 }
 
-/// A type change recorded in `delta.typeChanges`.
-#[derive(Debug)]
-struct TypeChange {
-    from_type: DataType,
-    to_type: DataType,
-    /// Path from the field to the changed array element or map key or value, if any.
-    field_path: Option<String>,
-}
-
 /// Validates the type change from `current` to its retained copy `field` and appends each change
 /// to the `delta.typeChanges` history of `field`.
 ///
@@ -127,34 +118,14 @@ pub(super) fn record_type_changes(
         }
         AllowedTypeWidening::Delta => {}
     }
-    let mut history = match field.metadata.get(key) {
-        None => Vec::new(),
-        Some(MetadataValue::Other(Value::Array(history))) => history.clone(),
-        Some(other) => {
-            return Err(KernelError::schema(format!(
-                "Field '{path}' has a non-array `{key}` annotation: {other}"
-            )));
-        }
-    };
+    let mut history = field.type_change_history(path)?.to_vec();
     for change in changes {
-        history.push(change.into_json()?);
+        history.push(serde_json::to_value(change)?);
     }
     field
         .metadata
         .insert(key.into(), MetadataValue::Other(Value::Array(history)));
     Ok(())
-}
-
-impl TypeChange {
-    fn into_json(self) -> KernelResult<Value> {
-        let mut change = serde_json::Map::new();
-        change.insert("fromType".into(), serde_json::to_value(&self.from_type)?);
-        change.insert("toType".into(), serde_json::to_value(&self.to_type)?);
-        if let Some(path) = self.field_path {
-            change.insert("fieldPath".into(), Value::String(path));
-        }
-        Ok(Value::Object(change))
-    }
 }
 
 /// Collects the primitive type changes between `current` and `updated`, descending through array
@@ -242,7 +213,7 @@ mod tests {
         let changes: Vec<_> = collect_type_changes(&current, &updated, &[], "f")
             .unwrap()
             .into_iter()
-            .map(|change| change.into_json().unwrap())
+            .map(|change| serde_json::to_value(change).unwrap())
             .collect();
         assert_eq!(changes, [expected]);
     }

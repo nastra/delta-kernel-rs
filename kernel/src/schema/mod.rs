@@ -300,6 +300,17 @@ pub enum ColumnMetadataKey {
     TypeChanges,
 }
 
+/// One entry of a field's [`ColumnMetadataKey::TypeChanges`] history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TypeChange {
+    pub(crate) from_type: DataType,
+    pub(crate) to_type: DataType,
+    /// Path from the field to the changed array element or map key or value, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) field_path: Option<String>,
+}
+
 /// Enumeration of metadata columns recognized by Delta Kernel.
 ///
 /// Metadata columns provide additional information about rows in a Delta table.
@@ -394,6 +405,20 @@ pub(crate) struct ExistingColumnMappingAnnotations<'a> {
 }
 
 impl StructField {
+    /// Returns the entries of this field's `delta.typeChanges` history as JSON, or no entries
+    /// when the field has none. The raw entries keep keys Kernel does not model, such as
+    /// `tableVersion`. `path` names the field in the error for a history that is not an array.
+    pub(crate) fn type_change_history(&self, path: &str) -> KernelResult<&[serde_json::Value]> {
+        let key = ColumnMetadataKey::TypeChanges.as_ref();
+        match self.metadata.get(key) {
+            None => Ok(&[]),
+            Some(MetadataValue::Other(serde_json::Value::Array(history))) => Ok(history),
+            Some(other) => Err(KernelError::schema(format!(
+                "Field '{path}' has a non-array `{key}` annotation: {other}"
+            ))),
+        }
+    }
+
     /// The name of the default row index metadata column.
     ///
     /// Note that the dot does not indicate a nested field, it is just a separator for the metadata
