@@ -17,8 +17,6 @@ use uuid::Uuid;
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
-#[cfg(test)]
-use crate::clustering::validate_clustering_columns;
 use crate::clustering::{create_clustering_domain_metadata, resolve_physical_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
@@ -234,7 +232,7 @@ fn validate_clustering_and_make_domain_metadata(
     reader_features: &mut Vec<TableFeature>,
     writer_features: &mut Vec<TableFeature>,
 ) -> KernelResult<DomainMetadata> {
-    validate_clustering_columns(logical_schema, logical_columns)?;
+    crate::clustering::validate_clustering_columns(logical_schema, logical_columns)?;
 
     add_feature_to_lists(
         TableFeature::ClusteredTable,
