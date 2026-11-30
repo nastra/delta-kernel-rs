@@ -2295,3 +2295,99 @@ async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<(
     assert_result_error_with_message(result, "Unsetting 'delta.' table properties");
     Ok(())
 }
+
+// ============================================================================
+// Property-only ALTER TABLE validates the whole final table configuration
+// ============================================================================
+
+#[rstest]
+#[case::row_tracking_without_names(
+    r#"{"delta.enableRowTracking":"true"}"#,
+    Some("Row tracking is enabled but the materialized column name")
+)]
+#[case::names_without_row_tracking(
+    r#"{"delta.rowTracking.materializedRowIdColumnName":"_row_id","delta.rowTracking.materializedRowCommitVersionColumnName":"_row_commit_version"}"#,
+    None
+)]
+#[case::name_conflicting_with_column_without_row_tracking(
+    r#"{"delta.rowTracking.materializedRowIdColumnName":"id"}"#,
+    Some("is reserved for internal use")
+)]
+#[tokio::test]
+async fn property_only_alter_validates_row_tracking_configuration(
+    #[case] configuration: &str,
+    #[case] expected_error: Option<&str>,
+) -> delta_kernel::Result<()> {
+    let (store, engine, table_url) = engine_store_setup("alter_row_tracking_names", None);
+    let schema = serde_json::to_string(&serde_json::to_string(simple_schema().as_ref()).unwrap())
+        .unwrap();
+    // v0 written directly: CREATE TABLE always fills both materialized names.
+    let v0 = format!(
+        r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}}}}
+{{"metaData":{{"id":"alter-row-tracking","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{configuration},"createdTime":1700000000000}}}}
+"#
+    );
+    add_commit(table_url.as_str(), store.as_ref(), 0, v0)
+        .await
+        .unwrap();
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(&engine, committer());
+
+    match expected_error {
+        Some(expected) => {
+            assert_result_error_with_message(result, expected);
+            let reloaded = Snapshot::builder_for(table_url).build(&engine)?;
+            assert_eq!(reloaded.version(), 0);
+        }
+        None => {
+            result?.commit(&engine)?.unwrap_committed();
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn property_only_alter_on_iceberg_compat_v2_table_keeps_protocol_and_nested_ids()
+-> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
+        StructField::nullable(
+            "m",
+            MapType::new(DataType::STRING, DataType::INTEGER, true),
+        ),
+    ])?);
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.enableIcebergCompatV2", "true")],
+    )?;
+
+    let post_commit = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    assert!(read_actions_from_commit(post_commit.table_root(), 1, "protocol")?.is_empty());
+    assert_eq!(
+        post_commit.table_configuration().protocol(),
+        snapshot.table_configuration().protocol()
+    );
+    assert_eq!(post_commit.schema(), snapshot.schema());
+    assert_eq!(
+        post_commit
+            .table_properties()
+            .column_mapping_max_column_id,
+        snapshot.table_properties().column_mapping_max_column_id
+    );
+    Ok(())
+}
