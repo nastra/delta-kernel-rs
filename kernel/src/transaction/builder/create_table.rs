@@ -221,29 +221,6 @@ impl ValidatedTableProperties {
     }
 }
 
-/// Test-only helper for clustering support during table creation.
-///
-/// Validates clustering columns, selects `ClusteredTable` and its `DomainMetadata` dependency,
-/// and creates the domain metadata action.
-#[cfg(test)]
-fn validate_clustering_and_make_domain_metadata(
-    logical_schema: &SchemaRef,
-    logical_columns: &[ColumnName],
-    reader_features: &mut Vec<TableFeature>,
-    writer_features: &mut Vec<TableFeature>,
-) -> KernelResult<DomainMetadata> {
-    crate::clustering::validate_clustering_columns(logical_schema, logical_columns)?;
-
-    add_feature_to_lists(
-        TableFeature::ClusteredTable,
-        reader_features,
-        writer_features,
-    );
-    ensure_domain_metadata_dependency(reader_features, writer_features);
-
-    Ok(create_clustering_domain_metadata(logical_columns))
-}
-
 /// Result of applying data layout configuration during table creation.
 ///
 /// Contains all outputs needed by `build()` from the data layout processing step.
@@ -1261,6 +1238,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::datatypes::Schema as ArrowSchema;
     use crate::arrow::record_batch::RecordBatch;
+    use crate::clustering::validate_clustering_columns;
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
@@ -1282,6 +1260,28 @@ mod tests {
         field_with_generation_expression, install_thread_local_metrics_reporter,
     };
     use crate::{Error, KernelError, Result};
+
+    /// Test-only helper for clustering support during table creation.
+    ///
+    /// Validates clustering columns, selects `ClusteredTable` and its `DomainMetadata` dependency,
+    /// and creates the domain metadata action.
+    fn validate_clustering_and_make_domain_metadata(
+        logical_schema: &SchemaRef,
+        logical_columns: &[ColumnName],
+        reader_features: &mut Vec<TableFeature>,
+        writer_features: &mut Vec<TableFeature>,
+    ) -> KernelResult<DomainMetadata> {
+        validate_clustering_columns(logical_schema, logical_columns)?;
+
+        add_feature_to_lists(
+            TableFeature::ClusteredTable,
+            reader_features,
+            writer_features,
+        );
+        ensure_domain_metadata_dependency(reader_features, writer_features);
+
+        Ok(create_clustering_domain_metadata(logical_columns))
+    }
 
     fn test_schema() -> SchemaRef {
         schema_ref! { not_null "id": INTEGER }
