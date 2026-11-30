@@ -1037,26 +1037,144 @@ async fn updated_schema_renames_a_field_to_the_name_of_a_dropped_field() -> delt
     Ok(())
 }
 
-#[tokio::test]
-async fn updated_schema_rejects_renaming_a_collated_field() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let collated = StructField::nullable("s", DataType::STRING).add_metadata([(
+/// Returns the struct field `field` holding the fields `fields` builds from its current ones.
+fn with_nested_fields(
+    mut field: StructField,
+    fields: impl FnOnce(&StructType) -> Vec<StructField>,
+) -> StructField {
+    let DataType::Struct(struct_type) = field.data_type() else {
+        panic!("{} is a struct", field.name());
+    };
+    field.data_type = with_fields(fields(struct_type)).into();
+    field
+}
+
+fn collated(name: &str) -> StructField {
+    StructField::nullable(name, DataType::STRING).add_metadata([(
         "__COLLATIONS",
-        MetadataValue::Other(serde_json::json!({ "s": "icu.UNICODE_CI" })),
-    )]);
+        MetadataValue::Other(json!({ name: "icu.UNICODE_CI" })),
+    )])
+}
+
+/// Creates a column-mapping table with a collated top-level field `s` and a struct `outer` holding
+/// a collated field `c`.
+fn collated_table() -> delta_kernel::Result<(
+    tempfile::TempDir,
+    Arc<DefaultEngine<TokioBackgroundExecutor>>,
+    SnapshotRef,
+)> {
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = with_fields([
+        collated("s"),
+        StructField::nullable("outer", with_fields([collated("c")])),
+    ]);
     let snapshot = create(
         &table_path,
         engine.as_ref(),
-        Arc::new(with_fields([collated])),
+        Arc::new(schema),
         &[("delta.columnMapping.mode", "name")],
         None,
     )?;
-    let renamed = with_fields([field(&snapshot.schema(), "s").with_name("t")]);
+    Ok((temp_dir, engine, snapshot))
+}
+
+#[rstest]
+#[case::top_level(|s: &StructType| vec![field(s, "s").with_name("t"), field(s, "outer")], "'s'")]
+#[case::nested_under_struct(
+    |s: &StructType| vec![
+        field(s, "s"),
+        with_nested_fields(field(s, "outer"), |o| vec![field(o, "c").with_name("d")]),
+    ],
+    "'c'"
+)]
+#[tokio::test]
+async fn updated_schema_rejects_renaming_a_collated_field(
+    #[case] edit: SchemaEdit,
+    #[case] renamed: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, engine, snapshot) = collated_table()?;
     assert_update_rejected(
         &snapshot,
         engine.as_ref(),
-        renamed,
-        "Renaming field 's' with a collation is not supported",
+        with_fields(edit(&snapshot.schema())),
+        &format!("Renaming field {renamed} with a collation is not supported"),
+    );
+    Ok(())
+}
+
+/// Collation annotations live on the field that owns the STRING, so dropping a collated field and
+/// re-adding one with the same name does not carry the collation over.
+#[tokio::test]
+async fn updated_schema_drops_a_nested_collated_field_and_readds_it_without_collation()
+-> delta_kernel::Result<()> {
+    let (_temp_dir, engine, snapshot) = collated_table()?;
+    let schema = snapshot.schema();
+    let dropped = update_schema(
+        &snapshot,
+        engine.as_ref(),
+        with_fields([
+            field(&schema, "s"),
+            with_nested_fields(field(&schema, "outer"), |_| {
+                vec![StructField::nullable("other", DataType::STRING)]
+            }),
+        ]),
+    )?;
+    let schema = dropped.schema();
+    let readded = update_schema(
+        &dropped,
+        engine.as_ref(),
+        with_fields([
+            field(&schema, "s"),
+            with_nested_fields(field(&schema, "outer"), |o| {
+                appended(o, StructField::nullable("c", DataType::STRING))
+            }),
+        ]),
+    )?;
+    let outer = field(&readded.schema(), "outer");
+    let DataType::Struct(outer) = outer.data_type() else {
+        panic!("outer is a struct");
+    };
+    let c = outer.field("c").unwrap();
+    assert!(
+        c.get_config_value(&ColumnMetadataKey::Collations).is_none(),
+        "{c:?}"
+    );
+    Ok(())
+}
+
+/// An ancestor's `__COLLATIONS` entry cannot name a field of a nested struct, so renaming or
+/// dropping such a field cannot leave a stale entry behind.
+#[rstest]
+#[case::struct_child(
+    StructField::nullable("outer", with_fields([StructField::nullable("c", DataType::STRING)])),
+    "outer.c"
+)]
+#[case::array_element_struct_child(
+    StructField::nullable(
+        "arr",
+        ArrayType::new(with_fields([StructField::nullable("c", DataType::STRING)]), true),
+    ),
+    "arr.element.c"
+)]
+#[tokio::test]
+async fn collation_entries_cannot_name_fields_of_a_nested_struct(
+    #[case] field: StructField,
+    #[case] path: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let annotated = field.add_metadata([(
+        "__COLLATIONS",
+        MetadataValue::Other(json!({ path: "icu.UNICODE_CI" })),
+    )]);
+    assert_result_error_with_message(
+        create(
+            &table_path,
+            engine.as_ref(),
+            Arc::new(with_fields([annotated])),
+            &[("delta.columnMapping.mode", "name")],
+            None,
+        ),
+        "must identify a STRING target owned by this field",
     );
     Ok(())
 }
