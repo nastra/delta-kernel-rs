@@ -28,13 +28,11 @@ use crate::table_features::{
 use crate::table_properties::{
     COLUMN_MAPPING_MAX_COLUMN_ID, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
     ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-    MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties,
+    MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties, UNIVERSAL_FORMAT_ENABLED_FORMATS,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Result};
 
-/// Universal formats (UniForm) the table is converted to, as a comma-separated list.
-const UNIVERSAL_FORMAT_ENABLED_FORMATS: &str = "delta.universalFormat.enabledFormats";
 /// The values `delta.universalFormat.enabledFormats` may list.
 const UNIVERSAL_FORMATS: [&str; 2] = ["hudi", "iceberg"];
 
@@ -245,21 +243,24 @@ fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()>
 /// is set, and rejects values other than `iceberg` and `hudi`. Mirrors Java's
 /// `IcebergUniversalFormatMetadataValidatorAndUpdater.validate`.
 fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelResult<()> {
-    let Some(formats) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
+    let Some(value) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
         return Ok(());
     };
-    // Java: `TableConfig.UNIVERSAL_FORMAT_ENABLED_FORMATS` accepts only these values.
-    if !formats.is_empty()
-        && formats
-            .split(',')
-            .any(|format| !UNIVERSAL_FORMATS.contains(&format.trim()))
+    let formats: Vec<&str> = if value.is_empty() {
+        Vec::new()
+    } else {
+        value.split(',').map(str::trim).collect()
+    };
+    if formats
+        .iter()
+        .any(|format| !UNIVERSAL_FORMATS.contains(format))
     {
         return Err(KernelError::generic(format!(
-            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': '{formats}'. \
+            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': '{value}'. \
              Each value must be in the set: {UNIVERSAL_FORMATS:?}"
         )));
     }
-    let iceberg_enabled = formats.split(',').any(|format| format.trim() == "iceberg");
+    let iceberg_enabled = formats.contains(&"iceberg");
     let compat_keys = [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3];
     let enabled_compat_count = compat_keys
         .iter()
@@ -1079,30 +1080,31 @@ mod tests {
     }
 
     #[rstest]
-    #[case::iceberg_with_one_compat_version(&[("iceberg", ""), (ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
-    #[case::hudi(&[("hudi", "")], None)]
-    #[case::empty(&[("", "")], None)]
+    #[case::iceberg_with_one_compat_version("iceberg", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
+    #[case::hudi("hudi", &[], None)]
+    #[case::empty("", &[], None)]
     #[case::unknown_format(
-        &[("iceberg,delta", ""), (ENABLE_ICEBERG_COMPAT_V2, "true")],
+        "iceberg,delta",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
         Some("Each value must be in the set: [\"hudi\", \"iceberg\"]")
     )]
     #[case::both_compat_versions(
-        &[("iceberg", ""), (ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
+        "iceberg",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
         Some("'delta.enableIcebergCompatV2' and 'delta.enableIcebergCompatV3' cannot be enabled at \
               the same time")
     )]
     #[case::both_compat_versions_without_iceberg(
-        &[("hudi", ""), (ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
+        "hudi",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
         Some("cannot be enabled at the same time")
     )]
     fn validate_universal_format_checks_formats_and_compat_versions(
-        #[case] entries: &[(&str, &str)],
+        #[case] formats: &str,
+        #[case] properties: &[(&str, &str)],
         #[case] expected_error: Option<&str>,
     ) {
-        // The first entry is the `delta.universalFormat.enabledFormats` value; the rest are
-        // properties.
-        let (formats, _) = entries[0];
-        let mut configuration: HashMap<String, String> = entries[1..]
+        let mut configuration: HashMap<String, String> = properties
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
