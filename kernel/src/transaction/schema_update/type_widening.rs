@@ -23,9 +23,10 @@ pub(super) enum AllowedTypeWidening {
 
 /// Rejects a type change of partition column `column` whose existing partition values Kernel
 /// cannot parse as the new type. Partition values are stored as strings in the log and parsed with
-/// `PrimitiveType::parse_scalar`, so only widenings whose stored strings parse unchanged as the new
-/// type are allowed: integer and float widenings, decimal precision increases, and integer to
-/// decimal with scale 0.
+/// `PrimitiveType::parse_scalar`, which reads neither a date string as a `timestamp_ntz` nor a
+/// decimal string whose scale differs from the target scale. So of the protocol widenings, only
+/// those that keep the scale (integer and float widenings, decimal precision increases, and integer
+/// to decimal with scale 0) are allowed.
 pub(super) fn validate_partition_column_type_change(
     column: &str,
     from: &DataType,
@@ -33,18 +34,13 @@ pub(super) fn validate_partition_column_type_change(
 ) -> KernelResult<()> {
     use PrimitiveType::*;
     let readable = from == to
-        || match (from, to) {
-            (DataType::Primitive(from), DataType::Primitive(to)) => match (from, to) {
-                (Byte, Short | Integer | Long | Double)
-                | (Short, Integer | Long | Double)
-                | (Integer, Long | Double)
-                | (Float, Double) => true,
-                (Decimal(from), Decimal(to)) => from.scale() == to.scale(),
-                (Byte | Short | Integer | Long, Decimal(to)) => to.scale() == 0,
-                _ => false,
-            },
-            _ => false,
-        };
+        || matches!((from, to), (DataType::Primitive(from), DataType::Primitive(to))
+        if from.is_protocol_type_widening(to) && match (from, to) {
+            (Date, TimestampNtz) => false,
+            (Decimal(from), Decimal(to)) => from.scale() == to.scale(),
+            (_, Decimal(to)) => to.scale() == 0,
+            _ => true,
+        });
     require!(
         readable,
         KernelError::unsupported(format!(
@@ -236,5 +232,28 @@ mod tests {
         let error =
             record_type_changes(&current, &mut field, "i", AllowedTypeWidening::Delta).unwrap_err();
         assert!(error.to_string().contains("non-array"), "{error}");
+    }
+
+    fn decimal(precision: u8, scale: u8) -> DataType {
+        DataType::decimal(precision, scale).unwrap()
+    }
+
+    #[rstest]
+    #[case::unchanged(DataType::DATE, DataType::DATE, true)]
+    #[case::byte_to_double(DataType::BYTE, DataType::DOUBLE, true)]
+    #[case::float_to_double(DataType::FLOAT, DataType::DOUBLE, true)]
+    #[case::long_to_decimal(DataType::LONG, decimal(20, 0), true)]
+    #[case::decimal_precision(decimal(5, 2), decimal(10, 2), true)]
+    #[case::short_to_scaled_decimal(DataType::SHORT, decimal(12, 2), false)]
+    #[case::decimal_scale(decimal(5, 2), decimal(8, 4), false)]
+    #[case::date_to_timestamp_ntz(DataType::DATE, DataType::TIMESTAMP_NTZ, false)]
+    #[case::decimal_narrowing(decimal(10, 2), decimal(8, 2), false)]
+    fn partition_columns_allow_only_widenings_whose_values_still_parse(
+        #[case] from: DataType,
+        #[case] to: DataType,
+        #[case] allowed: bool,
+    ) {
+        let result = validate_partition_column_type_change("p", &from, &to);
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
     }
 }
