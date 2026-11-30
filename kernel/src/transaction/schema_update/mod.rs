@@ -128,22 +128,28 @@ pub(crate) fn evolve_metadata_to_schema(
 
 /// Returns the type changes `table_config` permits.
 ///
-/// Type widening is enabled by `delta.enableTypeWidening`, as in Java. The Iceberg V2 subset
-/// applies while `icebergCompatV1` or `icebergCompatV2` is supported, as the protocol's type
-/// widening writer requirements state, or while `icebergCompatV3` is enabled, as its RFC states.
+/// Type widening requires the `typeWidening` or `typeWidening-preview` feature to be supported
+/// and `delta.enableTypeWidening` to be `true`. The Iceberg V2 subset applies while
+/// `icebergCompatV1` or `icebergCompatV2` is supported, as the protocol's type widening writer
+/// requirements state, or while `icebergCompatV3` is enabled, as its RFC states.
 fn allowed_type_widening(table_config: &TableConfiguration) -> AllowedTypeWidening {
-    let properties = table_config.table_properties();
+    let enabled = [
+        TableFeature::TypeWidening,
+        TableFeature::TypeWideningPreview,
+    ]
+    .iter()
+    .any(|feature| table_config.is_feature_enabled(feature));
+    if !enabled {
+        return AllowedTypeWidening::None;
+    }
     let iceberg_compat = [TableFeature::IcebergCompatV1, TableFeature::IcebergCompatV2]
         .iter()
         .any(|feature| table_config.is_feature_supported(feature))
-        || properties.enable_iceberg_compat_v3 == Some(true);
-    match (
-        properties.enable_type_widening == Some(true),
-        iceberg_compat,
-    ) {
-        (false, _) => AllowedTypeWidening::None,
-        (true, false) => AllowedTypeWidening::Delta,
-        (true, true) => AllowedTypeWidening::IcebergV2,
+        || table_config.table_properties().enable_iceberg_compat_v3 == Some(true);
+    if iceberg_compat {
+        AllowedTypeWidening::IcebergV2
+    } else {
+        AllowedTypeWidening::Delta
     }
 }
 
@@ -563,6 +569,7 @@ mod tests {
 
     use super::*;
     use crate::schema::{DataType, MetadataValue};
+    use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
 
     fn field_with_id(name: &str, id: i64) -> StructField {
         let mut field = StructField::nullable(name, DataType::STRING);
@@ -596,49 +603,40 @@ mod tests {
         assert_eq!(result.is_ok(), accepted, "{result:?}");
     }
 
-    fn table_config(properties: &[(&str, &str)]) -> TableConfiguration {
-        use crate::committer::FileSystemCommitter;
-        use crate::engine::sync::SyncEngine;
-        use crate::object_store::memory::InMemory;
-        use crate::transaction::create_table::create_table;
-
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
-        let schema =
-            Arc::new(StructType::try_new([StructField::nullable("i", DataType::INTEGER)]).unwrap());
-        create_table("memory:///", schema, "test", true)
-            .with_table_properties(properties.iter().copied())
-            .build(&engine, Box::new(FileSystemCommitter::new()))
-            .unwrap()
-            .commit(&engine)
-            .unwrap()
-            .unwrap_post_commit_snapshot()
-            .table_configuration()
-            .clone()
-    }
+    const TYPE_WIDENING: (&str, &str) = ("delta.enableTypeWidening", "true");
 
     #[rstest::rstest]
-    #[case::not_enabled(&[], AllowedTypeWidening::None)]
-    #[case::enabled(&[("delta.enableTypeWidening", "true")], AllowedTypeWidening::Delta)]
+    #[case::not_enabled(&[], &[TableFeature::TypeWidening], AllowedTypeWidening::None)]
+    #[case::enabled(&[TYPE_WIDENING], &[TableFeature::TypeWidening], AllowedTypeWidening::Delta)]
+    #[case::preview_enabled(
+        &[TYPE_WIDENING],
+        &[TableFeature::TypeWideningPreview],
+        AllowedTypeWidening::Delta
+    )]
+    #[case::property_without_feature(&[TYPE_WIDENING], &[], AllowedTypeWidening::None)]
     #[case::iceberg_compat_v2_supported_not_enabled(
-        &[
-            ("delta.enableTypeWidening", "true"),
-            ("delta.columnMapping.mode", "name"),
-            ("delta.feature.icebergCompatV2", "supported"),
-        ],
+        &[TYPE_WIDENING],
+        &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
         AllowedTypeWidening::IcebergV2
     )]
     #[case::iceberg_compat_v3_enabled(
-        &[
-            ("delta.enableTypeWidening", "true"),
-            ("delta.columnMapping.mode", "name"),
-            ("delta.enableIcebergCompatV3", "true"),
-        ],
+        &[TYPE_WIDENING, ("delta.enableIcebergCompatV3", "true")],
+        &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV3],
         AllowedTypeWidening::IcebergV2
     )]
     fn allowed_type_widening_follows_type_widening_and_iceberg_compat(
         #[case] properties: &[(&str, &str)],
+        #[case] features: &[TableFeature],
         #[case] expected: AllowedTypeWidening,
     ) {
-        assert_eq!(allowed_type_widening(&table_config(properties)), expected);
+        let table_config = MockTableConfigurationBuilder::new()
+            .with_properties(properties.iter().copied())
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features(features.iter().cloned())
+                    .build(),
+            )
+            .build();
+        assert_eq!(allowed_type_widening(&table_config), expected);
     }
 }
