@@ -9,15 +9,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::metadata_validation::{is_property_true, validate_metadata_for_write};
-use crate::actions::{Metadata, Protocol};
+use crate::actions::Metadata;
 use crate::schema::SchemaRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, FeatureType, LEGACY_WRITER_FEATURES, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, add_feature_to_lists,
-    add_schema_required_features, assign_column_mapping_to_existing_fields,
-    assign_iceberg_compat_nested_ids, check_no_deletion_vectors_support,
-    ensure_domain_metadata_dependency, extract_enabled_reader_features,
+    ColumnMappingMode, TableFeature, add_feature_to_lists, add_schema_required_features,
+    assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
+    check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
     get_column_mapping_mode_from_properties,
 };
 use crate::table_properties::{
@@ -96,10 +94,12 @@ pub(super) fn prepare_update_table_metadata(
     let should_emit_protocol = !writer_features.is_empty();
     let metadata = requested.with_configuration(configuration);
     let table_config = if should_emit_protocol {
-        TableConfiguration::try_new(
-            metadata,
-            upgrade_protocol(read_config, reader_features, writer_features)?,
-            read_config.table_root().clone(),
+        let protocol =
+            read_config.protocol_with_features_added(reader_features, writer_features)?;
+        TableConfiguration::try_new_from(
+            read_config,
+            Some(metadata),
+            Some(protocol),
             read_config.version(),
         )?
     } else {
@@ -173,61 +173,6 @@ fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()>
     Ok(())
 }
 
-/// Adds `new_reader_features` and `new_writer_features` to the protocol of `table_config`,
-/// retaining every feature the protocol already supports, including features implied by legacy
-/// versions.
-///
-/// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless a
-/// reader-writer feature is added, which moves it to version 3 with explicit reader features; a
-/// reader version 3 protocol keeps its explicit reader features.
-fn upgrade_protocol(
-    table_config: &TableConfiguration,
-    new_reader_features: Vec<TableFeature>,
-    new_writer_features: Vec<TableFeature>,
-) -> KernelResult<Protocol> {
-    let protocol = table_config.protocol();
-    let mut writer_features = match protocol.writer_features() {
-        Some(features) => features.to_vec(),
-        None => LEGACY_WRITER_FEATURES
-            .iter()
-            .filter(|feature| table_config.is_feature_supported(feature))
-            .cloned()
-            .collect(),
-    };
-    writer_features.extend(new_writer_features);
-    let reader_features = (protocol.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
-        || !new_reader_features.is_empty())
-    .then(|| {
-        // A legacy reader version implies reader features that need a matching writer version,
-        // such as `columnMapping` on reader 2 with writer 2, so keep only supported ones. On reader
-        // version 3 the filter keeps every listed feature.
-        let mut features: Vec<_> = extract_enabled_reader_features(protocol)
-            .into_iter()
-            .filter(|feature| table_config.is_feature_supported(feature))
-            .collect();
-        features.extend(new_reader_features);
-        // Every reader-writer feature must also be a reader feature. This also repairs the
-        // delta-spark shape with `columnMapping` listed only in `writerFeatures` (#3110).
-        for feature in &writer_features {
-            if feature.feature_type() == FeatureType::ReaderWriter && !features.contains(feature) {
-                features.push(feature.clone());
-            }
-        }
-        features
-    });
-    let min_reader_version = if reader_features.is_some() {
-        TABLE_FEATURES_MIN_READER_VERSION
-    } else {
-        protocol.min_reader_version()
-    };
-    Protocol::try_new(
-        min_reader_version,
-        TABLE_FEATURES_MIN_WRITER_VERSION,
-        reader_features,
-        Some(writer_features),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -237,12 +182,16 @@ mod tests {
     use strum::IntoEnumIterator as _;
 
     use super::*;
+    use crate::actions::Protocol;
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::object_store::memory::InMemory;
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
         schema_ref,
+    };
+    use crate::table_features::{
+        TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
     };
     use crate::table_properties::{
         COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS,
@@ -407,7 +356,7 @@ mod tests {
     /// Runs under default features, unlike the add-column test on the same reader-2/writer-5
     /// table, which needs `check-constraints-in-dev` to write.
     #[test]
-    fn upgrade_protocol_keeps_supported_implied_legacy_reader_features() {
+    fn protocol_with_features_added_keeps_supported_implied_legacy_reader_features() {
         let (_engine, snapshot, _tempdir) =
             load_test_table("cdf-column-mapping-name-mode").unwrap();
         let read_config = snapshot.table_configuration();
@@ -415,7 +364,9 @@ mod tests {
         assert!(read_config.is_feature_supported(&TableFeature::ColumnMapping));
         let ntz = TableFeature::TimestampWithoutTimezone;
 
-        let protocol = upgrade_protocol(read_config, vec![ntz.clone()], vec![ntz.clone()]).unwrap();
+        let protocol = read_config
+            .protocol_with_features_added(vec![ntz.clone()], vec![ntz.clone()])
+            .unwrap();
 
         let mut reader_features = protocol.reader_features().unwrap().to_vec();
         reader_features.sort_by_key(|feature| feature.to_string());

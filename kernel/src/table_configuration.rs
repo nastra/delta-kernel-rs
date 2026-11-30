@@ -1176,6 +1176,66 @@ impl TableConfiguration {
         }
     }
 
+    /// Returns this table's protocol with `new_reader_features` and `new_writer_features` added,
+    /// retaining every feature the protocol already supports, including features implied by legacy
+    /// versions.
+    ///
+    /// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless a
+    /// reader-writer feature is added, which moves it to version 3 with explicit reader features; a
+    /// reader version 3 protocol keeps its explicit reader features.
+    pub(crate) fn protocol_with_features_added(
+        &self,
+        new_reader_features: Vec<TableFeature>,
+        new_writer_features: Vec<TableFeature>,
+    ) -> KernelResult<Protocol> {
+        let protocol = &self.protocol;
+        let mut writer_features = match protocol.writer_features() {
+            Some(features) => features.to_vec(),
+            // A legacy writer version implies reader-writer features, such as `columnMapping` on
+            // writer 5, that also need a matching reader version, so keep only supported ones.
+            None => self
+                .get_enabled_writer_features()
+                .into_iter()
+                .filter(|feature| self.is_feature_supported(feature))
+                .collect(),
+        };
+        writer_features.extend(new_writer_features);
+        let reader_features = (protocol.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
+            || !new_reader_features.is_empty())
+        .then(|| {
+            // A legacy reader version implies reader features that need a matching writer
+            // version, such as `columnMapping` on reader 2 with writer 2, so keep only supported
+            // ones. On reader version 3 the filter keeps every listed feature.
+            let mut features: Vec<_> = self
+                .get_enabled_reader_features()
+                .into_iter()
+                .filter(|feature| self.is_feature_supported(feature))
+                .collect();
+            features.extend(new_reader_features);
+            // Every reader-writer feature must also be a reader feature. This also repairs the
+            // delta-spark shape with `columnMapping` listed only in `writerFeatures` (#3110).
+            for feature in &writer_features {
+                if feature.feature_type() == FeatureType::ReaderWriter
+                    && !features.contains(feature)
+                {
+                    features.push(feature.clone());
+                }
+            }
+            features
+        });
+        let min_reader_version = if reader_features.is_some() {
+            TABLE_FEATURES_MIN_READER_VERSION
+        } else {
+            protocol.min_reader_version()
+        };
+        Protocol::try_new(
+            min_reader_version,
+            TABLE_FEATURES_MIN_WRITER_VERSION,
+            reader_features,
+            Some(writer_features),
+        )
+    }
+
     /// Returns `Ok` if the kernel supports the given operation on this table. This checks that
     /// the protocol's features are all supported for the requested operation type.
     ///
