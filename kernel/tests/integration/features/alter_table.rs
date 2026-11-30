@@ -2628,3 +2628,41 @@ async fn property_only_alter_on_iceberg_compat_table_keeps_protocol_and_nested_i
     );
     Ok(())
 }
+
+/// CREATE TABLE accepts an icebergCompatV2 table whose protocol supports `deletionVectors` while
+/// deletion vectors are not enabled. A property-only ALTER on that table fails at `build()` and
+/// commits nothing.
+#[tokio::test]
+async fn alter_on_iceberg_compat_v2_table_with_supported_inactive_deletion_vectors_is_rejected()
+-> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[
+            ("delta.enableIcebergCompatV2", "true"),
+            ("delta.feature.deletionVectors", "supported"),
+        ],
+    )?;
+    let config = snapshot.table_configuration();
+    assert!(config.is_feature_supported(&TableFeature::DeletionVectors));
+    assert!(!config.is_feature_enabled(&TableFeature::DeletionVectors));
+
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(engine.as_ref(), committer());
+
+    assert_result_error_with_message(
+        result,
+        "Table features [deletionVectors] are incompatible with icebergCompatV2",
+    );
+    assert_eq!(
+        Snapshot::builder_for(&table_path)
+            .build(engine.as_ref())?
+            .version(),
+        0
+    );
+    Ok(())
+}
