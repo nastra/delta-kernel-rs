@@ -268,7 +268,11 @@ fn create_table_validates_iceberg_compat_type_changes(
             );
         }
         None => {
-            result.unwrap().commit(engine.as_ref()).unwrap();
+            result
+                .unwrap()
+                .commit(engine.as_ref())
+                .unwrap()
+                .unwrap_committed();
         }
     }
     Ok(())
