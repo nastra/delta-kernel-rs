@@ -875,6 +875,83 @@ async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_trav
     Ok(())
 }
 
+fn collated_string_field(name: &str) -> StructField {
+    StructField::nullable(name, DataType::STRING).with_metadata([(
+        ColumnMetadataKey::Collations.as_ref(),
+        MetadataValue::Other(json!({ name: "test.ASCII_CI" })),
+    )])
+}
+
+/// An update on a legacy reader 1 / writer 2 table commits a writer 7 protocol that keeps the
+/// features writer 2 implies. A writer-only feature keeps reader version 1 without reader features;
+/// a reader-writer feature moves it to reader version 3. The protocol must survive a checkpoint and
+/// a reload.
+#[rstest]
+#[case::writer_only_feature(
+    collated_string_field("added"),
+    1,
+    None,
+    &[TableFeature::AppendOnly, TableFeature::Collations, TableFeature::DomainMetadata,
+      TableFeature::Invariants],
+)]
+#[case::reader_writer_feature(
+    StructField::nullable("added", DataType::TIMESTAMP_NTZ),
+    3,
+    Some(&[TableFeature::TimestampWithoutTimezone][..]),
+    &[TableFeature::AppendOnly, TableFeature::Invariants, TableFeature::TimestampWithoutTimezone],
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
+    #[case] added: StructField,
+    #[case] expected_reader_version: i32,
+    #[case] expected_reader_features: Option<&[TableFeature]>,
+    #[case] expected_writer_features: &[TableFeature],
+    #[values(false, true)] checkpoint: bool,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let schema = serde_json::to_string(
+        &serde_json::to_string(simple_schema().as_ref()).map_err(KernelError::from)?,
+    )
+    .unwrap();
+    let v0 = format!(
+        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
+{{"metaData":{{"id":"alter-legacy-protocol","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{{}},"createdTime":1700000000000}}}}
+"#
+    );
+    let log_dir = std::path::Path::new(&table_path).join("_delta_log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(log_dir.join("00000000000000000000.json"), v0).unwrap();
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let added_type = added.data_type().clone();
+
+    let post_commit = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(added)
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    let post_commit = if checkpoint {
+        post_commit.checkpoint(engine.as_ref(), None)?.1
+    } else {
+        post_commit
+    };
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let protocol = reloaded.table_configuration().protocol();
+    assert_eq!(protocol, post_commit.table_configuration().protocol());
+    assert_eq!(protocol.min_reader_version(), expected_reader_version);
+    assert_eq!(protocol.min_writer_version(), 7);
+    assert_eq!(protocol.reader_features(), expected_reader_features);
+    let mut writer_features = protocol.writer_features().unwrap().to_vec();
+    writer_features.sort_by_key(|feature| feature.to_string());
+    assert_eq!(writer_features, expected_writer_features);
+    assert_eq!(
+        reloaded.schema().field("added").unwrap().data_type(),
+        &added_type
+    );
+    Ok(())
+}
+
 /// Back-to-back alters with a checkpoint in between, then a write against the evolved schema.
 /// Exercises: create (v0) → alter add A (v1) → checkpoint at v1 → alter add B (v2) → write
 /// row with values in both new columns (v3) → reload. The reload must rebuild the snapshot
