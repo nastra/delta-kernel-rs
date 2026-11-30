@@ -73,6 +73,17 @@ pub(crate) fn evolve_metadata_to_schema(
             "Cannot update the schema: the schema must contain at least one column"
         )
     );
+    // Partition values live in the log, not in data files, so a schema of only partition columns
+    // drops every column stored in the data files. CREATE TABLE rejects the same layout.
+    let partition_columns = table_config.metadata().partition_columns();
+    require!(
+        schema.fields().any(|field| !partition_columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(field.name()))),
+        KernelError::schema(
+            "Cannot update the schema: the table must keep at least one non-partition column"
+        )
+    );
     for field in schema.fields() {
         reject_metadata_columns(field)?;
     }

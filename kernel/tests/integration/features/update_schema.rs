@@ -604,19 +604,22 @@ async fn updated_schema_requires_column_mapping(
 }
 
 #[rstest]
-#[case::drop(|s: &StructType| vec![field(s, "id"), field(s, "address"), field(s, "tags")])]
+#[case::drop(
+    |s: &StructType| vec![field(s, "id"), field(s, "address"), field(s, "tags")],
+    "Cannot drop or rename partition column 'part'"
+)]
 #[case::rename(|s: &StructType| vec![
     field(s, "id"),
     field(s, "address"),
     field(s, "tags"),
     field(s, "part").with_name("partition"),
-])]
+], "Cannot drop or rename partition column 'part'")]
 #[case::case_only_rename(|s: &StructType| vec![
     field(s, "id"),
     field(s, "address"),
     field(s, "tags"),
     field(s, "part").with_name("PART"),
-])]
+], "Cannot drop or rename partition column 'part'")]
 // Dropping the partition column and adding a new one with the same name: the new column gets a
 // new physical name, so the existing partition values would be orphaned.
 #[case::drop_and_readd_with_the_same_name(|s: &StructType| vec![
@@ -624,10 +627,16 @@ async fn updated_schema_requires_column_mapping(
     field(s, "address"),
     field(s, "tags"),
     StructField::nullable("part", field(s, "part").data_type().clone()),
-])]
+], "Cannot drop or rename partition column 'part'")]
+// Partition values are not stored in data files, so this drops every column the files hold.
+#[case::only_partition_columns_kept(
+    |s: &StructType| vec![field(s, "part")],
+    "the table must keep at least one non-partition column"
+)]
 #[tokio::test]
 async fn updated_schema_rejects_dropping_or_renaming_partition_columns(
     #[case] edit: SchemaEdit,
+    #[case] expected_error: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create(
@@ -638,12 +647,7 @@ async fn updated_schema_rejects_dropping_or_renaming_partition_columns(
         Some(DataLayout::partitioned(["part"])),
     )?;
     let updated = with_fields(edit(&snapshot.schema()));
-    assert_update_rejected(
-        &snapshot,
-        engine.as_ref(),
-        updated,
-        "Cannot drop or rename partition column 'part'",
-    );
+    assert_update_rejected(&snapshot, engine.as_ref(), updated, expected_error);
     Ok(())
 }
 

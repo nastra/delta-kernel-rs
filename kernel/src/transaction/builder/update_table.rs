@@ -343,6 +343,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - changes to protocol-defined field metadata, such as generation expressions or defaults;
     /// - dropping or renaming a partition column or a `delta.dataSkippingStatsColumns` column,
     ///   dropping a clustering column, or renaming a collated field;
+    /// - a schema that keeps no field besides the partition columns;
     /// - adding or renaming a top-level field to a configured materialized row-tracking column
     ///   name.
     ///
