@@ -1,16 +1,14 @@
 //! Write-time validation of the table configuration that CREATE TABLE and metadata updates
 //! commit.
 
-use std::collections::HashMap;
-
 use crate::schema::StructField;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, V2_VALIDATOR, V3_VALIDATOR,
+    ColumnMappingMode, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
-    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING,
+    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
     UNIVERSAL_FORMAT_ENABLED_FORMATS,
 };
@@ -31,25 +29,30 @@ pub(super) fn validate_metadata_for_write(table_config: &TableConfiguration) -> 
             IcebergCompatValidationContext::Write,
         )?;
     }
-    validate_universal_format(table_config.metadata().configuration())?;
+    validate_universal_format(table_config)?;
     validate_row_tracking_column_names(table_config)?;
     Ok(())
-}
-
-/// Reads a boolean table property case-insensitively (`TRUE` counts as enabled).
-pub(super) fn is_property_true(configuration: &HashMap<String, String>, key: &str) -> bool {
-    configuration
-        .get(key)
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// Requires exactly one of `icebergCompatV2` and `icebergCompatV3` to be enabled when
 /// `delta.universalFormat.enabledFormats` contains `iceberg`, and at most one whenever the property
 /// is set, and rejects values other than `iceberg` and `hudi`.
-fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelResult<()> {
-    let Some(value) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
+fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<()> {
+    let Some(value) = table_config
+        .metadata()
+        .configuration()
+        .get(UNIVERSAL_FORMAT_ENABLED_FORMATS)
+    else {
         return Ok(());
     };
+    let enabled_compat_count = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
+        .iter()
+        .filter(|feature| table_config.is_feature_enabled(feature))
+        .count();
+    check_universal_format(value, enabled_compat_count)
+}
+
+fn check_universal_format(value: &str, enabled_compat_count: usize) -> KernelResult<()> {
     // Trailing empty segments are dropped, so `iceberg,` is valid.
     let formats: Vec<&str> = value
         .trim_end_matches(',')
@@ -67,10 +70,6 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
     }
     let iceberg_enabled = formats.contains(&"iceberg");
     let compat_keys = [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3];
-    let enabled_compat_count = compat_keys
-        .iter()
-        .filter(|key| is_property_true(configuration, key))
-        .count();
     if iceberg_enabled && enabled_compat_count == 0 {
         return Err(KernelError::generic(format!(
             "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': One of {} \
@@ -93,7 +92,7 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
 /// tracking is enabled.
 fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> KernelResult<()> {
     let configuration = table_config.metadata().configuration();
-    let row_tracking_enabled = is_property_true(configuration, ENABLE_ROW_TRACKING);
+    let row_tracking_enabled = table_config.table_properties().enable_row_tracking == Some(true);
     let schema = table_config.logical_schema();
     for key in [
         MATERIALIZED_ROW_ID_COLUMN_NAME,
@@ -129,52 +128,41 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::iceberg_with_one_compat_version("iceberg", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
-    #[case::hudi("hudi", &[], None)]
-    #[case::empty("", &[], None)]
-    #[case::trailing_comma("iceberg,", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
-    #[case::whitespace_around_formats(" iceberg , hudi ", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
-    #[case::empty_interior_format(
-        "iceberg,,hudi",
-        &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
-        Some("Each value must be in the set")
-    )]
+    #[case::iceberg_with_one_compat_version("iceberg", 1, None)]
+    #[case::hudi("hudi", 0, None)]
+    #[case::empty("", 0, None)]
+    #[case::trailing_comma("iceberg,", 1, None)]
+    #[case::whitespace_around_formats(" iceberg , hudi ", 1, None)]
+    #[case::empty_interior_format("iceberg,,hudi", 1, Some("Each value must be in the set"))]
     #[case::unknown_format(
         "iceberg,delta",
-        &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
+        1,
         Some("Each value must be in the set: [\"hudi\", \"iceberg\"]")
+    )]
+    #[case::iceberg_without_compat_version(
+        "iceberg",
+        0,
+        Some("must be set to \"true\" to enable iceberg uniform format")
     )]
     #[case::both_compat_versions(
         "iceberg",
-        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
-        Some("'delta.enableIcebergCompatV2' and 'delta.enableIcebergCompatV3' cannot be enabled at \
-              the same time")
-    )]
-    #[case::uppercase_compat_value("iceberg", &[(ENABLE_ICEBERG_COMPAT_V2, "TRUE")], None)]
-    #[case::uppercase_both_compat_versions(
-        "iceberg",
-        &[(ENABLE_ICEBERG_COMPAT_V2, "TRUE"), (ENABLE_ICEBERG_COMPAT_V3, "True")],
-        Some("cannot be enabled at the same time")
+        2,
+        Some(
+            "'delta.enableIcebergCompatV2' and 'delta.enableIcebergCompatV3' cannot be enabled at \
+              the same time"
+        )
     )]
     #[case::both_compat_versions_without_iceberg(
         "hudi",
-        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
+        2,
         Some("cannot be enabled at the same time")
     )]
-    fn validate_universal_format_checks_formats_and_compat_versions(
+    fn check_universal_format_checks_formats_and_compat_versions(
         #[case] formats: &str,
-        #[case] properties: &[(&str, &str)],
+        #[case] enabled_compat_count: usize,
         #[case] expected_error: Option<&str>,
     ) {
-        let mut configuration: HashMap<String, String> = properties
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        configuration.insert(
-            UNIVERSAL_FORMAT_ENABLED_FORMATS.to_string(),
-            formats.to_string(),
-        );
-        let result = validate_universal_format(&configuration);
+        let result = check_universal_format(formats, enabled_compat_count);
         match expected_error {
             Some(expected) => assert_result_error_with_message(result, expected),
             None => result.unwrap(),

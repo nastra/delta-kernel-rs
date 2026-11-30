@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::metadata_validation::{is_property_true, validate_metadata_for_write};
+use super::metadata_validation::validate_metadata_for_write;
 use crate::actions::Metadata;
 use crate::schema::SchemaRef;
 use crate::table_configuration::TableConfiguration;
@@ -14,7 +14,7 @@ use crate::table_features::{
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
     get_column_mapping_mode_from_properties,
 };
-use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING};
+use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V3, TableProperties};
 use crate::{KernelError, KernelResult, Result};
 
 /// Table configuration that an update to an existing table commits.
@@ -121,8 +121,7 @@ fn validate_transitions(
     new_configuration: &HashMap<String, String>,
     has_schema_changes: bool,
 ) -> KernelResult<()> {
-    let old_configuration = read_config.metadata().configuration();
-    let old_mode = get_column_mapping_mode_from_properties(old_configuration)?;
+    let old_mode = get_column_mapping_mode_from_properties(read_config.metadata().configuration())?;
     let new_mode = get_column_mapping_mode_from_properties(new_configuration)?;
     if old_mode != new_mode {
         if (old_mode, new_mode) != (ColumnMappingMode::None, ColumnMappingMode::Name) {
@@ -136,18 +135,20 @@ fn validate_transitions(
             ));
         }
     }
+    let old_properties = read_config.table_properties();
+    let new_properties = TableProperties::from(new_configuration.iter());
     // Enabling requires backfilling row ids and row commit versions, and disabling cannot be
     // undone.
-    if is_property_true(old_configuration, ENABLE_ROW_TRACKING)
-        != is_property_true(new_configuration, ENABLE_ROW_TRACKING)
+    if (old_properties.enable_row_tracking == Some(true))
+        != (new_properties.enable_row_tracking == Some(true))
     {
         return Err(KernelError::unsupported(
             "Row tracking support cannot be changed once the table is created.",
         ));
     }
     match (
-        is_property_true(old_configuration, ENABLE_ICEBERG_COMPAT_V3),
-        is_property_true(new_configuration, ENABLE_ICEBERG_COMPAT_V3),
+        old_properties.enable_iceberg_compat_v3 == Some(true),
+        new_properties.enable_iceberg_compat_v3 == Some(true),
     ) {
         (false, true) => Err(KernelError::unsupported(format!(
             "Cannot enable {ENABLE_ICEBERG_COMPAT_V3} on an existing table. Enablement is only \
@@ -194,7 +195,7 @@ mod tests {
     };
     use crate::table_properties::{
         COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS,
-        ENABLE_ICEBERG_COMPAT_V2, ENABLE_IN_COMMIT_TIMESTAMPS,
+        ENABLE_ICEBERG_COMPAT_V2, ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING,
         IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
         MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
         UNIVERSAL_FORMAT_ENABLED_FORMATS,
@@ -643,13 +644,11 @@ mod tests {
     #[case::name_to_id(&[(COLUMN_MAPPING_MODE, "name")], &[(COLUMN_MAPPING_MODE, Some("id"))], false, "Changing column mapping mode from 'name' to 'id' is not supported")]
     #[case::mode_change_with_schema_change(&[], &[(COLUMN_MAPPING_MODE, Some("name"))], true, "Cannot update mapping mode and perform schema evolution")]
     #[case::enable_row_tracking(&[], &[(ENABLE_ROW_TRACKING, Some("true"))], false, "Row tracking support cannot be changed")]
-    #[case::enable_row_tracking_other_case(&[], &[(ENABLE_ROW_TRACKING, Some("TRUE"))], false, "Row tracking support cannot be changed")]
     #[case::disable_row_tracking(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, Some("false"))], false, "Row tracking support cannot be changed")]
     #[case::remove_row_tracking(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, None)], false, "Row tracking support cannot be changed")]
     #[case::enable_iceberg_compat_v3(&[], &[(ENABLE_ICEBERG_COMPAT_V3, Some("true"))], false, "Cannot enable delta.enableIcebergCompatV3 on an existing table")]
     #[case::disable_iceberg_compat_v3(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], &[(ENABLE_ICEBERG_COMPAT_V3, Some("false"))], false, "Disabling delta.enableIcebergCompatV3 on an existing table is not allowed")]
     #[case::row_tracking_name_missing(&[(ENABLE_ROW_TRACKING, "true")], &[(MATERIALIZED_ROW_ID_COLUMN_NAME, None)], false, "Row tracking is enabled but the materialized column name")]
-    #[case::row_tracking_name_missing_other_case(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, Some("TRUE")), (MATERIALIZED_ROW_ID_COLUMN_NAME, None)], false, "Row tracking is enabled but the materialized column name")]
     #[case::uniform_without_iceberg_compat(&[], &[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg"))], false, "must be set to \"true\" to enable iceberg uniform format")]
     fn unsupported_update_is_rejected(
         #[case] create_properties: &[(&str, &str)],
@@ -717,6 +716,24 @@ mod tests {
         )
     }
 
+    /// UniForm and the IcebergCompat write checks read the same parsed property, so a value that
+    /// does not parse as a boolean enables neither.
+    #[test]
+    fn uniform_rejects_iceberg_compat_value_that_does_not_parse_as_true() {
+        let read_config = iceberg_compat_v2_table();
+        let requested = with_configuration(
+            &read_config,
+            &[
+                (ENABLE_ICEBERG_COMPAT_V2, Some("TRUE")),
+                (UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg")),
+            ],
+        );
+        assert_result_error_with_message(
+            prepare_update_table_metadata(&read_config, requested, false),
+            "must be set to \"true\" to enable iceberg uniform format",
+        );
+    }
+
     /// Properties whose feature the protocol does not support do not trigger nested-id assignment.
     #[rstest]
     #[case::iceberg_compat_unsupported(&[(COLUMN_MAPPING_MODE, "name")])]
@@ -754,10 +771,8 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn iceberg_compat_update_assigns_missing_nested_ids_and_keeps_existing_ones(
-        #[values("true", "TRUE")] compat_value: &str,
-    ) {
+    #[test]
+    fn iceberg_compat_update_assigns_missing_nested_ids_and_keeps_existing_ones() {
         let created = iceberg_compat_v2_table();
         let expected_arr = nested_ids(&created, "arr");
         assert!(expected_arr.is_some());
@@ -789,13 +804,7 @@ mod tests {
             .column_mapping_max_column_id
             .unwrap();
 
-        let requested = with_configuration(
-            &read_config,
-            &[
-                ("app.key", Some("value")),
-                (ENABLE_ICEBERG_COMPAT_V2, Some(compat_value)),
-            ],
-        );
+        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
         let config = &prepared.table_config;
