@@ -406,9 +406,10 @@ pub unsafe extern "C" fn update_table_txn_builder_with_table_properties_removed(
 ///
 /// Each [`FfiColumnName`] contains literal field-name segments; dots within a segment are not
 /// separators. An empty array clears the clustering columns; not calling this function keeps them.
-/// Repeated calls replace earlier ones. Copies the paths before returning a replacement builder,
-/// or a decoding error. See [`UpdateTableTransactionBuilder::with_clustering_columns`] for the
-/// validation that runs at build.
+/// Repeated calls replace earlier ones. Copies the paths, so the caller may free them after the
+/// call returns. Returns a replacement builder, or an error if a path cannot be decoded. See
+/// [`UpdateTableTransactionBuilder::with_clustering_columns`] for the validation that runs at
+/// build.
 ///
 /// # Safety
 ///
