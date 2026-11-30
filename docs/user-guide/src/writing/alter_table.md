@@ -44,7 +44,7 @@ For a rewrite that preserves logical data, select the data operation, such as
 > [!NOTE]
 > The incremental operations are adding columns and making columns nullable. To drop, rename, or
 > reorder columns on a column-mapping table, supply the complete schema instead. See
-> [Replacing the schema](#replacing-the-schema).
+> [Replacing the schema](#replacing-the-schema). Changing a column's type is not supported.
 
 ## Adding a column
 
@@ -207,7 +207,7 @@ let result = snapshot
 Renamed and reordered columns keep their physical names, so existing data files still read
 correctly. You cannot combine `with_updated_schema()` with `add_column()` or `set_nullable()` in
 one transaction. For the supported changes and the rules `build()` enforces, see the
-[`with_updated_schema` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html).
+[`with_updated_schema` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html#method.with_updated_schema).
 
 ## Evolving a schema while writing
 

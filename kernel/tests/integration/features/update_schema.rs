@@ -629,7 +629,7 @@ async fn updated_schema_requires_column_mapping(
     field(s, "part").with_name("PART"),
 ])]
 // Dropping the partition column and adding a new one with the same name: the new column gets a
-// new physical name, so the existing partition values would be orphaned. Java accepts this.
+// new physical name, so the existing partition values would be orphaned.
 #[case::drop_and_readd_with_the_same_name(|s: &StructType| vec![
     field(s, "id"),
     field(s, "address"),

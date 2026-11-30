@@ -5,7 +5,6 @@
 //! physical names of the fields it keeps (as returned by
 //! [`Snapshot::schema`](crate::Snapshot::schema)). Fields without column-mapping metadata are new
 //! and receive fresh identities; Kernel never accepts a caller-chosen identity for a new field.
-//! This mirrors Delta Kernel Java's `SchemaUtils.validateUpdatedSchemaAndGetUpdatedSchema`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,8 +65,8 @@ pub(crate) fn evolve_metadata_to_schema(
     validate_max_column_id_property(configured_max_column_id)?;
     let mut max_column_id = max_column_id_seed(configured_max_column_id, &current_schema);
 
-    // Like Java's `SchemaUtils.validateSchema`: dropping every column would leave a table that can
-    // no longer be scanned, and re-added columns get fresh identities, so the data would be lost.
+    // Dropping every column would leave a table that can no longer be scanned, and re-added columns
+    // get fresh identities, so the data would be lost.
     require!(
         schema.fields().next().is_some(),
         KernelError::schema(
@@ -283,8 +282,8 @@ fn validate_added_field(added: &FieldChange) -> KernelResult<()> {
     );
     reject_generated_or_identity_metadata(&added.field)?;
     for_each_struct_field_in(&added.field, |field| {
-        // As in Java's `validateUpdatedSchemaCompatibility`, every new struct field must be
-        // nullable, including fields nested in structs, arrays, and maps of the added field.
+        // Every new struct field must be nullable, including fields nested in structs, arrays, and
+        // maps of the added field.
         require!(
             field.is_nullable(),
             KernelError::schema(format!(
