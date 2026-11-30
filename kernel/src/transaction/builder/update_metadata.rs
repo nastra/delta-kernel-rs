@@ -391,33 +391,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn collated_column_on_preview_collations_table_keeps_protocol() {
+    /// A table that supports the other form of a preview/stable feature keeps its protocol when an
+    /// added column requires the feature.
+    #[rstest]
+    #[case::collations(collated_string_field(), TableFeature::Collations)]
+    #[case::variant(
+        StructField::nullable("added", DataType::unshredded_variant()),
+        TableFeature::VariantType
+    )]
+    #[case::file(
+        StructField::nullable("added", DataType::file_type()),
+        TableFeature::FileTypePreview
+    )]
+    fn added_column_on_alternate_form_table_keeps_protocol(
+        #[case] added: StructField,
+        #[case] derived: TableFeature,
+    ) {
         let created = create_test_table(test_schema_flat(), &[]);
-        let protocol = created.protocol();
-        let mut writer_features = protocol.writer_features().unwrap().to_vec();
-        writer_features.extend([
-            TableFeature::CollationsPreview,
-            TableFeature::DomainMetadata,
-        ]);
-        let protocol = Protocol::try_new_modern(
-            protocol.reader_features().unwrap().to_vec(),
-            writer_features,
-        )
-        .unwrap();
+        let mut reader_features = created.protocol().reader_features().unwrap().to_vec();
+        let mut writer_features = created.protocol().writer_features().unwrap().to_vec();
+        add_feature_to_lists(
+            derived.alternate_form().unwrap(),
+            &mut reader_features,
+            &mut writer_features,
+        );
+        ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
+        let protocol = Protocol::try_new_modern(reader_features, writer_features).unwrap();
         let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
+        assert!(!read_config.is_feature_supported(&derived));
 
-        let prepared = add_column(&read_config, collated_string_field()).unwrap();
+        let prepared = add_column(&read_config, added).unwrap();
 
         assert!(!prepared.should_emit_protocol);
-        assert!(
-            !prepared
-                .table_config
-                .protocol()
-                .writer_features()
-                .unwrap()
-                .contains(&TableFeature::Collations)
-        );
+        assert_eq!(prepared.table_config.protocol(), read_config.protocol());
     }
 
     #[test]
@@ -959,29 +965,9 @@ mod tests {
     #[case::string_column_added(|c: &TableConfiguration| {
         add_column(c, StructField::nullable("added", DataType::STRING))
     })]
-    #[case::file_column_added(|c: &TableConfiguration| {
-        add_column(c, StructField::nullable("added", DataType::file_type()))
-    })]
     fn update_on_stable_file_type_table_keeps_protocol(#[case] update: PrepareUpdate) {
         let read_config = stable_file_type_table();
         let prepared = update(&read_config).unwrap();
-        assert!(!prepared.should_emit_protocol);
-        assert_eq!(prepared.table_config.protocol(), read_config.protocol());
-    }
-
-    #[test]
-    fn variant_column_on_preview_variant_table_keeps_protocol() {
-        let (_engine, snapshot, _tempdir) = load_test_table("unshredded-variant").unwrap();
-        let read_config = snapshot.table_configuration().clone();
-        assert!(read_config.is_feature_supported(&TableFeature::VariantTypePreview));
-        assert!(!read_config.is_feature_supported(&TableFeature::VariantType));
-
-        let prepared = add_column(
-            &read_config,
-            StructField::nullable("added", DataType::unshredded_variant()),
-        )
-        .unwrap();
-
         assert!(!prepared.should_emit_protocol);
         assert_eq!(prepared.table_config.protocol(), read_config.protocol());
     }
