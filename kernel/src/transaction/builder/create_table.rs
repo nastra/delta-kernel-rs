@@ -16,6 +16,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::TransactionBuilder;
+use super::metadata_validation::validate_metadata_for_write;
 use super::state::TransactionBuilderState;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
@@ -28,14 +29,12 @@ use crate::schema::{
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
-    SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
-    add_schema_required_features,
+    ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX, SET_TABLE_FEATURE_SUPPORTED_VALUE,
+    TableFeature, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_metadata, auto_enable_property_driven_features,
     ensure_domain_metadata_dependency, find_max_column_id_in_schema,
     get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
     strip_stray_column_mapping_metadata,
-    validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     APPEND_ONLY, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY, CHECKPOINT_WRITE_STATS_AS_JSON,
@@ -1165,14 +1164,7 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    // Run the same checks as the write path so the created table is writable.
-    effective_table_config.ensure_write_supported()?;
+    validate_metadata_for_write(&effective_table_config)?;
 
     let span = tracing::info_span!(
         "txn",

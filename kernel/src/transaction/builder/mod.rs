@@ -6,6 +6,7 @@
 #![allow(unreachable_pub, dead_code)]
 
 pub mod create_table;
+mod metadata_validation;
 mod state;
 mod update_metadata;
 pub mod update_table;
