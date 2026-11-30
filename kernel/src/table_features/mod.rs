@@ -8,7 +8,7 @@ pub(crate) use column_mapping::get_any_level_column_physical_name;
 pub use column_mapping::validate_schema_column_mapping;
 pub(crate) use column_mapping::{
     ColumnIdAllocator, StaleAnnotationPolicy, assign_column_mapping_to_existing_fields,
-    assign_iceberg_compat_nested_ids, column_mapping_mode, get_column_mapping_mode_from_properties,
+    assign_missing_nested_ids, column_mapping_mode, get_column_mapping_mode_from_properties,
     physical_to_logical_column_name_and_type, schema_has_column_mapping_metadata,
     strip_stray_column_mapping_metadata, validate_and_extract_column_mapping_annotations,
     validate_column_mapping_id,
@@ -1066,14 +1066,11 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
-/// Adds to `reader_features` and `writer_features` the features that the data types and annotations
-/// anywhere in `schema` (nested structs, arrays, and maps included) require: `variantType`,
-/// `fileType-preview`, `timestampNtz`, and `collations`.
+/// Adds to `reader_features` and `writer_features` every feature that a data type or field
+/// annotation anywhere in `schema` (nested structs, arrays, and maps included) requires.
 ///
 /// The stable `fileType` feature is deliberately not written: the protocol change is still only
 /// proposed, and a stable feature name is permanent once it is in a table's protocol.
-///
-/// `invariants` is not derived here: CREATE TABLE enables it separately for non-null columns.
 pub(crate) fn add_schema_required_features(
     schema: &Schema,
     reader_features: &mut Vec<TableFeature>,

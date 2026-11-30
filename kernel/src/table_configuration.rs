@@ -1213,8 +1213,8 @@ impl TableConfiguration {
                 .filter(|feature| self.is_feature_supported(feature))
                 .collect();
             features.extend(new_reader_features);
-            // Every reader-writer feature must also be a reader feature. This also repairs the
-            // delta-spark shape with `columnMapping` listed only in `writerFeatures` (#3110).
+            // Every reader-writer feature must also be a reader feature. This also repairs tables
+            // that an older delta-spark wrote with `columnMapping` only in `writerFeatures`.
             for feature in &writer_features {
                 if feature.feature_type() == FeatureType::ReaderWriter
                     && !features.contains(feature)
@@ -1476,11 +1476,19 @@ impl TableConfiguration {
         }
     }
 
+    /// The IcebergCompat features enabled on this table.
+    pub(crate) fn enabled_iceberg_compat_features(
+        &self,
+    ) -> impl Iterator<Item = TableFeature> + '_ {
+        [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
+            .into_iter()
+            .filter(|feature| self.is_feature_enabled(feature))
+    }
+
     /// Returns true when the table requires every AddFile to carry a non-null
     /// `stats.numRecords`.
     pub(crate) fn requires_stats_num_records(&self) -> bool {
-        self.is_feature_enabled(&TableFeature::IcebergCompatV2)
-            || self.is_feature_enabled(&TableFeature::IcebergCompatV3)
+        self.enabled_iceberg_compat_features().next().is_some()
     }
 
     pub(crate) fn validate_feature_support_for_remove(&self) -> KernelResult<()> {

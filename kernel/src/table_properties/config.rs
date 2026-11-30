@@ -102,7 +102,10 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
     editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
 ];
 
-/// TODO: change these to editable once protocol-preparation code is added
+/// TODO: change these to editable once protocol-preparation code is added. Making
+/// `delta.columnMapping.mode`, `delta.enableRowTracking` or `delta.enableIcebergCompatV3` editable
+/// makes the transition checks in `prepare_update_table_metadata` reachable; add end-to-end tests
+/// for them then.
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
     recognized(APPEND_ONLY),
     recognized(COLUMN_MAPPING_MODE),

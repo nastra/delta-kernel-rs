@@ -11,6 +11,8 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Scalar, column_name};
+use delta_kernel::object_store::DynObjectStore;
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema, schema_ref, try_schema,
@@ -28,6 +30,7 @@ use test_utils::{
     read_actions_from_commit, test_read, test_table_setup, test_table_setup_mt,
     write_batch_to_table,
 };
+use url::Url;
 
 fn simple_schema() -> SchemaRef {
     schema_ref! {
@@ -38,6 +41,24 @@ fn simple_schema() -> SchemaRef {
 
 fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
+}
+
+/// Writes commit 0 with `protocol` and a Metadata action holding `schema` and `configuration`, both
+/// JSON. Used for table states that CREATE TABLE does not produce.
+async fn write_raw_v0(
+    store: &DynObjectStore,
+    table_url: &Url,
+    protocol: &str,
+    schema: &StructType,
+    configuration: &str,
+) {
+    let schema = serde_json::to_string(&serde_json::to_string(schema).unwrap()).unwrap();
+    let v0 = format!(
+        r#"{{"protocol":{protocol}}}
+{{"metaData":{{"id":"raw-v0","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{configuration},"createdTime":1700000000000}}}}
+"#
+    );
+    add_commit(table_url.as_str(), store, 0, v0).await.unwrap();
 }
 
 #[rstest]
@@ -838,12 +859,34 @@ async fn add_column_upgrades_protocol_for_type_feature(
     Ok(())
 }
 
-/// The post-commit snapshot, a checkpoint written from it, and a reload must all carry the upgraded
-/// protocol, while time travel to the version before the upgrade must not.
+/// What a test writes after an ALTER TABLE commit, before it reloads the table.
+#[derive(Clone, Copy, Debug)]
+enum PostCommit {
+    Commit,
+    Checkpoint,
+    Checksum,
+}
+
+impl PostCommit {
+    fn apply(
+        self,
+        snapshot: Arc<Snapshot>,
+        engine: &dyn delta_kernel::Engine,
+    ) -> delta_kernel::Result<Arc<Snapshot>> {
+        Ok(match self {
+            PostCommit::Commit => snapshot,
+            PostCommit::Checkpoint => snapshot.checkpoint(engine, None)?.1,
+            PostCommit::Checksum => snapshot.write_checksum(engine)?.1,
+        })
+    }
+}
+
+/// The post-commit snapshot, a checkpoint or checksum written from it, and a reload must all carry
+/// the upgraded protocol, while time travel to the version before the upgrade must not.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_travel(
-    #[values(false, true)] checkpoint: bool,
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
 ) -> delta_kernel::Result<()> {
     let feature = TableFeature::TimestampWithoutTimezone;
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -861,11 +904,7 @@ async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_trav
             .table_configuration()
             .is_feature_supported(&feature)
     );
-    let post_commit = if checkpoint {
-        post_commit.checkpoint(engine.as_ref(), None)?.1
-    } else {
-        post_commit
-    };
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(
@@ -893,7 +932,8 @@ fn collated_string_field(name: &str) -> StructField {
 /// An update on a legacy reader 1 / writer 2 table commits a writer 7 protocol that keeps the
 /// features writer 2 implies. A writer-only feature keeps reader version 1 without reader features;
 /// a reader-writer feature moves it to reader version 3. The protocol must survive a checkpoint and
-/// a reload.
+/// a reload, after a checkpoint or checksum, and time travel to version 0 must still read the
+/// legacy protocol.
 #[rstest]
 #[case::writer_only_feature(
     collated_string_field("added"),
@@ -914,21 +954,17 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
     #[case] expected_reader_version: i32,
     #[case] expected_reader_features: Option<&[TableFeature]>,
     #[case] expected_writer_features: &[TableFeature],
-    #[values(false, true)] checkpoint: bool,
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    let schema = serde_json::to_string(
-        &serde_json::to_string(simple_schema().as_ref()).map_err(KernelError::from)?,
+    write_raw_v0(
+        &LocalFileSystem::new(),
+        &Url::from_directory_path(&table_path).unwrap(),
+        r#"{"minReaderVersion":1,"minWriterVersion":2}"#,
+        &simple_schema(),
+        "{}",
     )
-    .unwrap();
-    let v0 = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
-{{"metaData":{{"id":"alter-legacy-protocol","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{{}},"createdTime":1700000000000}}}}
-"#
-    );
-    let log_dir = std::path::Path::new(&table_path).join("_delta_log");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    std::fs::write(log_dir.join("00000000000000000000.json"), v0).unwrap();
+    .await;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let added_type = added.data_type().clone();
 
@@ -938,11 +974,7 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    let post_commit = if checkpoint {
-        post_commit.checkpoint(engine.as_ref(), None)?.1
-    } else {
-        post_commit
-    };
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = reloaded.table_configuration().protocol();
@@ -957,6 +989,62 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
         reloaded.schema().field("added").unwrap().data_type(),
         &added_type
     );
+    let original = Snapshot::builder_for(&table_path)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    let original_protocol = original.table_configuration().protocol();
+    assert_eq!(original_protocol.min_reader_version(), 1);
+    assert_eq!(original_protocol.min_writer_version(), 2);
+    Ok(())
+}
+
+/// Adding a writer-only feature to a reader version 3 table keeps its existing reader features.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_only_feature_on_reader_3_table_keeps_existing_reader_features(
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[
+            ("delta.enableDeletionVectors", "true"),
+            ("delta.columnMapping.mode", "name"),
+        ],
+    )?;
+    let before = snapshot.table_configuration().protocol().clone();
+    assert_eq!(before.min_reader_version(), 3);
+    let before_reader_features = before.reader_features().unwrap().to_vec();
+    assert!(before_reader_features.contains(&TableFeature::DeletionVectors));
+    assert!(before_reader_features.contains(&TableFeature::ColumnMapping));
+
+    let post_commit = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(collated_string_field("added"))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        post_commit.table_configuration().protocol()
+    );
+    assert_eq!(reloaded.schema(), post_commit.schema());
+    let protocol = reloaded.table_configuration().protocol();
+    assert_eq!(protocol.min_reader_version(), 3);
+    assert_eq!(
+        protocol.reader_features().unwrap(),
+        &before_reader_features[..]
+    );
+    let writer_features = protocol.writer_features().unwrap();
+    assert!(writer_features.contains(&TableFeature::Collations));
+    for feature in before.writer_features().unwrap() {
+        assert!(writer_features.contains(feature), "lost {feature}");
+    }
     Ok(())
 }
 
@@ -2188,18 +2276,15 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
         (StructField::nullable("value", DataType::INTEGER)
             .add_metadata([("delta.columnMapping.id", MetadataValue::Number(2))])),
     };
-    let escaped =
-        serde_json::to_string(&serde_json::to_string(&stale_schema).map_err(KernelError::from)?)
-            .unwrap();
     // v0 written directly to bypass create_table validation (which strips stale annotations).
-    let v0 = format!(
-        r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
-{{"metaData":{{"id":"alter-stale-cm","format":{{"provider":"parquet","options":{{}}}},"schemaString":{escaped},"partitionColumns":[],"configuration":{{}},"createdTime":1700000000000}}}}
-"#
-    );
-    add_commit(table_url.as_str(), store.as_ref(), 0, v0)
-        .await
-        .unwrap();
+    write_raw_v0(
+        store.as_ref(),
+        &table_url,
+        r#"{"minReaderVersion":1,"minWriterVersion":2}"#,
+        &stale_schema,
+        "{}",
+    )
+    .await;
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     snapshot
@@ -2406,23 +2491,29 @@ async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<(
     r#"{"delta.rowTracking.materializedRowIdColumnName":"id"}"#,
     Some("is reserved for internal use")
 )]
+#[case::row_tracking_without_commit_version_name(
+    r#"{"delta.enableRowTracking":"true","delta.rowTracking.materializedRowIdColumnName":"_row_id"}"#,
+    Some("materialized column name `delta.rowTracking.materializedRowCommitVersionColumnName` is missing")
+)]
+#[case::commit_version_name_conflicting_with_column(
+    r#"{"delta.rowTracking.materializedRowCommitVersionColumnName":"name"}"#,
+    Some("Cannot use column name 'name' because it is reserved for internal use")
+)]
 #[tokio::test]
 async fn property_only_alter_validates_row_tracking_configuration(
     #[case] configuration: &str,
     #[case] expected_error: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("alter_row_tracking_names", None);
-    let schema =
-        serde_json::to_string(&serde_json::to_string(simple_schema().as_ref()).unwrap()).unwrap();
     // v0 written directly: CREATE TABLE always fills both materialized names.
-    let v0 = format!(
-        r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}}}}
-{{"metaData":{{"id":"alter-row-tracking","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{configuration},"createdTime":1700000000000}}}}
-"#
-    );
-    add_commit(table_url.as_str(), store.as_ref(), 0, v0)
-        .await
-        .unwrap();
+    write_raw_v0(
+        store.as_ref(),
+        &table_url,
+        r#"{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}"#,
+        &simple_schema(),
+        configuration,
+    )
+    .await;
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
 
     let result = snapshot
@@ -2440,6 +2531,74 @@ async fn property_only_alter_validates_row_tracking_configuration(
             result?.commit(&engine)?.unwrap_committed();
         }
     }
+    Ok(())
+}
+
+/// A property-only ALTER on an IcebergCompatV2 table whose array column has no nested ids assigns
+/// them and raises `delta.columnMapping.maxColumnId`, and both survive a checkpoint or checksum.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn property_only_alter_on_iceberg_compat_v2_table_assigns_missing_nested_ids(
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let cm_field = |name: &str, id: i64, data_type: DataType| {
+        StructField::nullable(name, data_type).with_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(format!("col-{id}")),
+            ),
+        ])
+    };
+    let schema = StructType::try_new([
+        cm_field("id", 1, DataType::INTEGER),
+        cm_field("arr", 2, ArrayType::new(DataType::INTEGER, true).into()),
+    ])?;
+    write_raw_v0(
+        &LocalFileSystem::new(),
+        &Url::from_directory_path(&table_path).unwrap(),
+        r#"{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["columnMapping"],"writerFeatures":["columnMapping","icebergCompatV2"]}"#,
+        &schema,
+        r#"{"delta.columnMapping.mode":"name","delta.columnMapping.maxColumnId":"2","delta.enableIcebergCompatV2":"true"}"#,
+    )
+    .await;
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    let post_commit = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        post_commit.table_configuration().protocol()
+    );
+    assert_eq!(reloaded.schema(), post_commit.schema());
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        snapshot.table_configuration().protocol()
+    );
+    assert_eq!(
+        reloaded
+            .schema()
+            .field("arr")
+            .unwrap()
+            .get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds),
+        Some(&MetadataValue::Other(json!({ "col-2.element": 3 })))
+    );
+    assert_eq!(
+        reloaded.table_properties().column_mapping_max_column_id,
+        Some(3)
+    );
     Ok(())
 }
 

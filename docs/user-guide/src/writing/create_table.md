@@ -338,11 +338,11 @@ indicates a transient error.
 - Feature signals (`delta.feature.*`) are checked against an allow list
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
-- `delta.enableRowTracking` must be `true` or `false`
 
 **Table configuration:**
 - Kernel must support writing the resulting table, and it must pass the `icebergCompatV2` and
-  `icebergCompatV3` write checks when either is enabled. Updates run the same checks.
+  `icebergCompatV3` write checks when either is enabled. For updates, see
+  [Validation rules](./alter_table.md#validation-rules).
 
 **Data layout:**
 - Clustering columns (if specified) exist in the schema. Both top-level and nested paths

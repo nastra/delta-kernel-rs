@@ -5,7 +5,6 @@
 //! - Write-side: Schema transformation for assigning IDs and physical names
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
@@ -16,9 +15,9 @@ use super::TableFeature;
 use crate::actions::Protocol;
 use crate::schema::{
     ArrayType, ColumnMetadataKey, ColumnName, DataType, ExistingColumnMappingAnnotations,
-    MakePhysical, MapType, MetadataValue, Schema, SchemaRef, StructField, StructType,
+    MakePhysical, MapType, MetadataValue, Schema, StructField, StructType,
 };
-use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, TableProperties};
+use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
@@ -533,16 +532,16 @@ type NestedFieldIds = serde_json::Map<String, serde_json::Value>;
 /// fields), so their ids are reserved rather than stored.
 const FILE_SUBFIELD_ID_COUNT: i64 = 6;
 
-/// Assigns column-mapping ids and physical names to every field of `schema` and records the new
-/// `delta.columnMapping.maxColumnId` in `configuration`. Each physical name is the field's current
-/// name, since the existing data files were written with those names.
+/// Assigns column-mapping ids above `max_id` and physical names to every field of `schema`, and
+/// advances `max_id` to the largest assigned id. Each physical name is the field's current name,
+/// since the existing data files were written with those names.
 ///
 /// Column-mapping annotations left over from earlier history are dropped first: with mapping
 /// disabled they do not describe the data files, which were written with the field names.
 pub(crate) fn assign_column_mapping_to_existing_fields(
     schema: &StructType,
-    configuration: &mut HashMap<String, String>,
-) -> KernelResult<SchemaRef> {
+    max_id: &mut i64,
+) -> KernelResult<StructType> {
     /// Sets each field's physical name to its name. Variant and file sub-fields are left as they
     /// are, as CREATE TABLE does.
     struct FieldNameAsPhysicalName;
@@ -568,37 +567,22 @@ pub(crate) fn assign_column_mapping_to_existing_fields(
     let schema = FieldNameAsPhysicalName
         .transform_struct(&schema)
         .into_owned();
-    let mut max_id = TableProperties::from(configuration.iter())
-        .column_mapping_max_column_id
-        .unwrap_or(0);
-    let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
-    configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
-    Ok(Arc::new(schema))
+    assign_column_mapping_metadata(&schema, max_id, false)
 }
 
-/// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped `schema`
-/// that have none. Writes `delta.columnMapping.maxColumnId` to `configuration` whenever it is
-/// missing or lower than the largest id in use, including when no slot needed an id. Returns
-/// `schema` itself when every slot already has an id.
-pub(crate) fn assign_iceberg_compat_nested_ids(
-    schema: &SchemaRef,
-    configuration: &mut HashMap<String, String>,
-) -> KernelResult<SchemaRef> {
-    let configured_max_id =
-        TableProperties::from(configuration.iter()).column_mapping_max_column_id;
-    let mut max_id = configured_max_id
-        .unwrap_or(0)
-        .max(find_max_column_id_in_schema(schema).unwrap_or(0));
-    let max_id_before = max_id;
-    let with_nested_ids = assign_nested_cm_ids(schema, &mut max_id)?;
-    if configured_max_id != Some(max_id) {
-        configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
-    }
+/// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped
+/// `schema` that have none, above both `max_id` and every id already in `schema`. On return,
+/// `max_id` is at least the largest id in `schema`, including the assigned ones. Returns `None`
+/// when every slot already has an id.
+pub(crate) fn assign_missing_nested_ids(
+    schema: &StructType,
+    max_id: &mut i64,
+) -> KernelResult<Option<StructType>> {
+    *max_id = (*max_id).max(find_max_column_id_in_schema(schema).unwrap_or(0));
+    let max_id_before = *max_id;
+    let with_nested_ids = assign_nested_cm_ids(schema, max_id)?;
     // Every assigned id advances `max_id`, so an unchanged `max_id` means an unchanged schema.
-    if max_id == max_id_before {
-        return Ok(schema.clone());
-    }
-    Ok(Arc::new(with_nested_ids))
+    Ok((*max_id != max_id_before).then_some(with_nested_ids))
 }
 
 /// If `data_type` is a `file`, advances `max_id` past the ids reserved for its sub-fields, given
