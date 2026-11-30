@@ -540,15 +540,15 @@ fn compute_field_update(
 ) -> Result<Option<FieldUpdate>, SchemaDiffError> {
     let mut changes = Vec::new();
 
-    // Check for name change (rename)
-    if before.field.name() != after.field.name() {
-        changes.push(FieldChangeType::Renamed);
-    }
-
     if before.parent != after.parent {
         changes.push(FieldChangeType::Moved {
             from: before.path.clone(),
         });
+    }
+
+    // Check for name change (rename)
+    if before.field.name() != after.field.name() {
+        changes.push(FieldChangeType::Renamed);
     }
 
     // Check for nullability change - distinguish between tightening and loosening

@@ -84,9 +84,6 @@ pub struct UpdateTableBuilderState {
     is_blind_append: bool,
 }
 
-const CONFLICTING_SCHEMA_CHANGES: &str = "with_updated_schema cannot be combined with add_column, \
-     add_column_at, or set_nullable in one transaction";
-
 /// The schema change requested on an [`UpdateTableTransactionBuilder`].
 enum SchemaChange {
     /// Incremental operations, applied in call order.
@@ -118,6 +115,15 @@ impl UpdateTableBuilderState {
                 self.schema_change = Some(SchemaChange::Conflict)
             }
         }
+    }
+
+    fn replace_schema(&mut self, schema: SchemaRef) {
+        self.schema_change = match self.schema_change {
+            None | Some(SchemaChange::Replace(_)) => Some(SchemaChange::Replace(schema)),
+            Some(SchemaChange::Operations(_) | SchemaChange::Conflict) => {
+                Some(SchemaChange::Conflict)
+            }
+        };
     }
 
     #[cfg(test)]
@@ -335,12 +341,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// [`add_column`](Self::add_column), [`add_column_at`](Self::add_column_at), or
     /// [`set_nullable`](Self::set_nullable) in the same transaction.
     pub fn with_updated_schema(mut self, schema: SchemaRef) -> Self {
-        self.local_state.schema_change = match self.local_state.schema_change {
-            None | Some(SchemaChange::Replace(_)) => Some(SchemaChange::Replace(schema)),
-            Some(SchemaChange::Operations(_) | SchemaChange::Conflict) => {
-                Some(SchemaChange::Conflict)
-            }
-        };
+        self.local_state.replace_schema(schema);
         self
     }
 
@@ -431,7 +432,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         // the replacement schema, so the two forms are kept exclusive.
         if matches!(self.local_state.schema_change, Some(SchemaChange::Conflict)) {
             return Err(KernelError::invalid_transaction_state(
-                CONFLICTING_SCHEMA_CHANGES,
+                "with_updated_schema cannot be combined with add_column, add_column_at, or \
+                 set_nullable in one transaction",
             ));
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
@@ -547,9 +549,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
         Some(SchemaChange::Replace(schema)) => {
             evolve_metadata_to_schema(&effective_table_config, &schema)?
         }
-        // `validate` rejects a conflicting request before the builder state is consumed.
         Some(SchemaChange::Conflict) => {
-            return Err(KernelError::invalid_transaction_state(CONFLICTING_SCHEMA_CHANGES).into());
+            return Err(KernelError::internal_error(
+                "conflicting schema changes passed builder validation",
+            )
+            .into());
         }
         None => effective_table_config.metadata().clone(),
     };

@@ -87,11 +87,12 @@ pub(crate) fn evolve_metadata_to_schema(
     let schema = assign_field_identities(schema, &current_fields, &mut max_column_id)?;
     let diff = SchemaDiff::new(&current_schema, &schema)
         .map_err(|e| KernelError::schema(format!("Invalid schema update: {e}")))?;
-    for added in &diff.added_fields {
-        validate_added_field(added)?;
-    }
+    // Updates first: a field moved into an added struct is reported as a move, not as an addition.
     for update in &diff.updated_fields {
         validate_field_update(update)?;
+    }
+    for added in &diff.added_fields {
+        validate_added_field(added)?;
     }
     validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
     // Property updates cannot enable change data feed on an existing table, so the read
