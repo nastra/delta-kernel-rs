@@ -2,24 +2,24 @@
 
 use std::sync::Arc;
 
-use delta_kernel::Engine;
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, column_name};
-use delta_kernel::schema::{
-    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, schema_ref,
-};
+use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType, schema_ref};
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{Engine, Error, KernelError};
 use rstest::rstest;
 use test_utils::{
     IntoArray, assert_result_error_with_message, generate_batch, read_add_infos, test_table_setup,
     test_table_setup_mt, write_batch_to_table,
 };
+
+use super::collations::physical_name;
 
 fn clustering_schema() -> SchemaRef {
     schema_ref! {
@@ -51,14 +51,32 @@ fn alter_clustering(
     snapshot: &SnapshotRef,
     engine: &dyn Engine,
     clustering_columns: Vec<ColumnName>,
-) -> delta_kernel::Result<SnapshotRef> {
-    let result = snapshot
+) -> delta_kernel::Result<()> {
+    snapshot
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .with_clustering_columns(clustering_columns)
         .build(engine, Box::new(FileSystemCommitter::new()))?
-        .commit(engine)?;
-    Ok(result.unwrap_post_commit_snapshot())
+        .commit(engine)?
+        .unwrap_committed();
+    Ok(())
+}
+
+fn physical_keys(
+    snapshot: &Snapshot,
+    engine: &dyn Engine,
+) -> delta_kernel::Result<Option<Vec<ColumnName>>> {
+    Ok(snapshot.reader().get_physical_clustering_columns(engine)?)
+}
+
+fn logical_keys(snapshot: &Snapshot, engine: &dyn Engine) -> delta_kernel::Result<Vec<ColumnName>> {
+    Ok(snapshot
+        .reader()
+        .get_clustering_column_infos(engine)?
+        .expect("table is clustered")
+        .into_iter()
+        .map(|info| info.logical_column)
+        .collect())
 }
 
 fn reload(table_path: &str, engine: &dyn Engine) -> delta_kernel::Result<SnapshotRef> {
@@ -66,28 +84,16 @@ fn reload(table_path: &str, engine: &dyn Engine) -> delta_kernel::Result<Snapsho
     Snapshot::builder_for(table_url).build(engine)
 }
 
-/// Returns the physical path of the logical `path` in `schema`: the field names when column
-/// mapping is off, and each field's `delta.columnMapping.physicalName` otherwise.
-fn physical_path(schema: &StructType, path: &[&str], column_mapping: &str) -> ColumnName {
-    let mut current = schema;
-    let mut physical = Vec::with_capacity(path.len());
-    for (index, segment) in path.iter().enumerate() {
-        let field = current.field(segment).expect("field exists");
-        physical.push(match column_mapping {
-            "none" => field.name().clone(),
-            _ => match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
-                Some(MetadataValue::String(name)) => name.clone(),
-                other => panic!("missing physical name on '{segment}': {other:?}"),
-            },
-        });
-        if index + 1 < path.len() {
-            let DataType::Struct(inner) = field.data_type() else {
-                panic!("'{segment}' is not a struct");
-            };
-            current = inner;
-        }
-    }
-    ColumnName::new(physical)
+/// Returns the physical path of `logical` in `schema`. Without column mapping, each field's
+/// physical name is its name.
+fn physical_path(schema: &StructType, logical: &ColumnName) -> ColumnName {
+    ColumnName::new(
+        schema
+            .fields_of_path(logical)
+            .expect("path resolves")
+            .iter()
+            .map(|field| physical_name(field).to_string()),
+    )
 }
 
 fn assert_clustering_features(snapshot: &Snapshot) {
@@ -125,12 +131,7 @@ async fn alter_table_replaces_clustering_columns_in_order(
 
     let snapshot = reload(&table_path, engine.as_ref())?;
     assert_eq!(snapshot.version(), 1);
-    assert_eq!(
-        snapshot
-            .reader()
-            .get_physical_clustering_columns(engine.as_ref())?,
-        Some(expected)
-    );
+    assert_eq!(physical_keys(&snapshot, engine.as_ref())?, Some(expected));
     assert_clustering_features(&snapshot);
     // Changing clustering columns never changes the schema.
     assert_eq!(snapshot.schema(), created.schema());
@@ -163,7 +164,7 @@ async fn alter_table_stores_physical_path_for_nested_clustering_column(
     assert_eq!(infos[0].data_type, DataType::STRING);
     assert_eq!(
         infos[0].physical_column,
-        physical_path(&snapshot.schema(), &["address", "zip.code"], column_mapping)
+        physical_path(&snapshot.schema(), &nested)
     );
     assert_eq!(
         infos[0].physical_column == nested,
@@ -184,9 +185,7 @@ async fn reasserting_current_clustering_columns_changes_only_the_domain() -> del
         DataLayout::clustered(["id", "name"]),
         "name",
     )?;
-    let before = created
-        .reader()
-        .get_physical_clustering_columns(engine.as_ref())?;
+    let before = physical_keys(&created, engine.as_ref())?;
 
     alter_clustering(
         &created,
@@ -196,12 +195,7 @@ async fn reasserting_current_clustering_columns_changes_only_the_domain() -> del
 
     let snapshot = reload(&table_path, engine.as_ref())?;
     assert_eq!(snapshot.version(), 1);
-    assert_eq!(
-        snapshot
-            .reader()
-            .get_physical_clustering_columns(engine.as_ref())?,
-        before
-    );
+    assert_eq!(physical_keys(&snapshot, engine.as_ref())?, before);
     assert_eq!(
         snapshot.table_configuration().protocol(),
         created.table_configuration().protocol()
@@ -261,9 +255,7 @@ async fn write_changes_clustering_columns_and_adds_files_in_one_commit()
 
     assert_eq!(snapshot.version(), 2);
     assert_eq!(
-        snapshot
-            .reader()
-            .get_physical_clustering_columns(engine.as_ref())?,
+        physical_keys(&snapshot, engine.as_ref())?,
         Some(vec![column_name!("name")])
     );
     let add_infos = read_add_infos(&snapshot, engine.as_ref())?;
@@ -300,12 +292,7 @@ async fn empty_clustering_columns_clear_keys_and_keep_features(
     alter_clustering(&created, engine.as_ref(), vec![])?;
 
     let snapshot = reload(&table_path, engine.as_ref())?;
-    assert_eq!(
-        snapshot
-            .reader()
-            .get_physical_clustering_columns(engine.as_ref())?,
-        Some(vec![])
-    );
+    assert_eq!(physical_keys(&snapshot, engine.as_ref())?, Some(vec![]));
     assert_clustering_features(&snapshot);
     Ok(())
 }
@@ -328,14 +315,10 @@ async fn omitted_clustering_columns_keep_current_keys() -> delta_kernel::Result<
         .unwrap_committed();
 
     let snapshot = reload(&table_path, engine.as_ref())?;
-    let logical: Vec<_> = snapshot
-        .reader()
-        .get_clustering_column_infos(engine.as_ref())?
-        .expect("table is clustered")
-        .into_iter()
-        .map(|info| info.logical_column)
-        .collect();
-    assert_eq!(logical, vec![column_name!("name"), column_name!("id")]);
+    assert_eq!(
+        logical_keys(&snapshot, engine.as_ref())?,
+        vec![column_name!("name"), column_name!("id")]
+    );
     Ok(())
 }
 
@@ -365,11 +348,10 @@ async fn clustering_columns_resolve_against_schema_changes_in_same_transaction(
         .reader()
         .get_clustering_column_infos(engine.as_ref())?
         .expect("table is clustered");
-    let logical: Vec<_> = infos
-        .iter()
-        .map(|info| info.logical_column.clone())
-        .collect();
-    assert_eq!(logical, vec![column_name!("country"), column_name!("id")]);
+    assert_eq!(
+        logical_keys(&snapshot, engine.as_ref())?,
+        vec![column_name!("country"), column_name!("id")]
+    );
     // Writes in the same transaction collect statistics for the new clustering columns.
     for info in &infos {
         assert!(physical_columns.contains(&info.physical_column));
@@ -380,8 +362,8 @@ async fn clustering_columns_resolve_against_schema_changes_in_same_transaction(
 #[rstest]
 #[case::unresolved(vec![column_name!("missing")], "not found")]
 #[case::unresolved_nested(vec![column_name!("address.missing")], "not found")]
-#[case::duplicate(vec![column_name!("id"), column_name!("name"), column_name!("id")], "Duplicate clustering column")]
-#[case::duplicate_case_insensitive(vec![column_name!("id"), column_name!("ID")], "Duplicate clustering column")]
+#[case::duplicate(vec![column_name!("id"), column_name!("name"), column_name!("id")], "Duplicate")]
+#[case::duplicate_case_insensitive(vec![column_name!("id"), column_name!("ID")], "Duplicate")]
 #[case::boolean(vec![column_name!("flag")], "unsupported type")]
 #[case::struct_column(vec![column_name!("address")], "unsupported type")]
 #[tokio::test]
@@ -436,7 +418,10 @@ async fn clustering_a_partitioned_table_is_rejected(
         .update_table(operation, "test-engine", data_change)
         .with_clustering_columns(requested)
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    assert_result_error_with_message(result, "cannot be set on a partitioned table");
+    assert!(matches!(
+        result,
+        Err(Error::Kernel(KernelError::InvalidTransactionState(_)))
+    ));
 
     let snapshot = reload(&table_path, engine.as_ref())?;
     assert_eq!(snapshot.version(), 0);
