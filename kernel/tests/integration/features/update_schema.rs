@@ -9,6 +9,7 @@ use delta_kernel::arrow::json::ReaderBuilder;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::expressions::{Predicate, col, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
@@ -23,7 +24,8 @@ use delta_kernel::{Engine, KernelError, SnapshotRef};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::{
-    add_commit, assert_result_error_with_message, read_scan, test_table_setup, write_batch_to_table,
+    add_commit, assert_result_error_with_message, read_scan, test_table_setup, test_table_setup_mt,
+    write_batch_to_table,
 };
 use url::Url;
 
@@ -1543,5 +1545,73 @@ async fn updated_schema_adds_and_drops_fields_inside_retained_containers(
     let inner = inner.as_struct();
     assert_eq!(inner.column(0).as_string::<i32>().value(0), "x");
     assert!(inner.column(1).is_null(0), "the added field is null");
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_column_reads_across_versions(
+    #[values(false, true)] checkpoint_after_rename: bool,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot = create(
+        &table_path,
+        engine.as_ref(),
+        flat_schema(),
+        &[("delta.columnMapping.mode", "name")],
+        None,
+    )?;
+    let batch = batch_from_json(
+        &snapshot,
+        r#"{"id": 1, "name": "a", "zip": "z1"}
+{"id": 2, "name": "b", "zip": "z2"}"#,
+    );
+    let written = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let schema = written.schema();
+    let renamed = with_fields([
+        field(&schema, "id"),
+        field(&schema, "name").with_name("label"),
+        field(&schema, "zip"),
+    ]);
+    let committed = update_schema(&written, engine.as_ref(), renamed)?;
+    if checkpoint_after_rename {
+        committed.checkpoint(engine.as_ref(), None)?;
+    }
+
+    // Time travel to the version before the rename sees the old name.
+    let before = Snapshot::builder_for(&table_path)
+        .at_version(written.version())
+        .build(engine.as_ref())?;
+    assert!(before.schema().field("name").is_some());
+    assert!(before.schema().field("label").is_none());
+
+    // An incremental update from the old snapshot and a fresh load both see the new name.
+    let incremental = Snapshot::builder_from(written.clone()).build(engine.as_ref())?;
+    let latest = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    for snapshot in [incremental, latest.clone()] {
+        assert_eq!(snapshot.version(), committed.version());
+        assert_eq!(snapshot.schema(), committed.schema());
+        let batches = read_scan(&snapshot.scan_builder().build()?, engine.clone())?;
+        let labels: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch.column(1).as_string::<i32>().iter())
+            .collect();
+        assert_eq!(labels, [Some("a"), Some("b")]);
+    }
+
+    // The stats written under the physical name still drive data skipping on the new name.
+    for (value, expected_rows) in [("a", 2), ("zzz", 0)] {
+        let predicate = Predicate::eq(col!("label"), lit(value));
+        let scan = latest
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(predicate))
+            .build()?;
+        let rows: usize = read_scan(&scan, engine.clone())?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, expected_rows, "predicate label = {value}");
+    }
     Ok(())
 }
