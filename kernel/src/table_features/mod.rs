@@ -1071,12 +1071,12 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
 type SchemaPredicate = fn(&Schema) -> bool;
 
 /// Each schema predicate paired with the feature a schema that matches it requires. Nested
-/// structs, arrays, and maps count. `TableConfiguration::try_new` rejects a schema that matches a
-/// predicate when the protocol supports neither form of its feature.
+/// structs, arrays, and maps count. The read-side checks are the `validate_*_feature_support`
+/// functions that `TableConfiguration::try_new` calls; a test keeps the two in sync.
 ///
 /// The stable `fileType` feature is deliberately not written: the protocol change is still only
 /// proposed, and a stable feature name is permanent once it is in a table's protocol.
-pub(crate) const SCHEMA_REQUIRED_FEATURES: [(SchemaPredicate, TableFeature); 4] = [
+const SCHEMA_REQUIRED_FEATURES: [(SchemaPredicate, TableFeature); 4] = [
     (schema_contains_variant_type, TableFeature::VariantType),
     (schema_contains_file_type, TableFeature::FileTypePreview),
     (
@@ -1235,6 +1235,46 @@ mod tests {
     use strum::IntoEnumIterator as _;
 
     use super::*;
+
+    /// `TableConfiguration::try_new` requires every feature that `SCHEMA_REQUIRED_FEATURES`
+    /// derives, in either form, so derivation and the load-time checks agree.
+    #[rstest]
+    #[case::variant(crate::schema::DataType::unshredded_variant())]
+    #[case::file(crate::schema::DataType::file_type())]
+    #[case::timestamp_ntz(crate::schema::DataType::TIMESTAMP_NTZ)]
+    #[case::collated_string(crate::schema::DataType::STRING)]
+    fn try_new_requires_each_schema_required_feature(#[case] data_type: crate::schema::DataType) {
+        use crate::schema::{ColumnMetadataKey, MetadataValue, StructField, StructType};
+        use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
+
+        let mut field = StructField::nullable("c", data_type.clone());
+        if data_type == crate::schema::DataType::STRING {
+            field = field.with_metadata([(
+                ColumnMetadataKey::Collations.as_ref(),
+                MetadataValue::Other(serde_json::json!({ "c": "test.ASCII_CI" })),
+            )]);
+        }
+        // One case per entry: a new entry needs a new case.
+        assert_eq!(SCHEMA_REQUIRED_FEATURES.len(), 4);
+        let schema = StructType::new_unchecked([field]);
+        let mut required = SCHEMA_REQUIRED_FEATURES
+            .iter()
+            .filter(|(is_required, _)| is_required(&schema));
+        let (_, feature) = required.next().expect("the schema matches one entry");
+        assert!(required.next().is_none());
+
+        let config = |features: Vec<TableFeature>| {
+            MockTableConfigurationBuilder::new()
+                .with_schema(schema.clone())
+                .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+                .try_build()
+        };
+        assert!(config(vec![TableFeature::DomainMetadata]).is_err());
+        for form in std::iter::once(feature.clone()).chain(feature.alternate_form()) {
+            config(vec![form.clone(), TableFeature::DomainMetadata])
+                .unwrap_or_else(|err| panic!("{form}: {err}"));
+        }
+    }
 
     #[test]
     fn alternate_form_pairs_features_symmetrically() {
