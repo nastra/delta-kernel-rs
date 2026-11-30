@@ -36,13 +36,12 @@ use crate::table_features::V4_VALIDATOR;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
-    ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType,
+    ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType, ICEBERG_COMPAT_VALIDATORS,
     IcebergCompatValidationContext, KernelSupport, LEGACY_WRITER_FEATURES,
     MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
-    get_any_level_column_physical_name, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support,
+    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, check_reader_version_range,
+    column_mapping_mode, extract_enabled_reader_features, get_any_level_column_physical_name,
+    validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
 };
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::SchemaTransform as _;
@@ -456,16 +455,13 @@ impl TableConfiguration {
         // Reject tables with geo-typed columns that don't declare the `geospatial` feature.
         #[cfg(feature = "geo-type-in-dev")]
         validate_geospatial_feature_support(&table_config)?;
-        validate_iceberg_compat_if_needed(
-            &table_config,
-            &V2_VALIDATOR,
-            IcebergCompatValidationContext::TableConfiguration,
-        )?;
-        validate_iceberg_compat_if_needed(
-            &table_config,
-            &V3_VALIDATOR,
-            IcebergCompatValidationContext::TableConfiguration,
-        )?;
+        for validator in ICEBERG_COMPAT_VALIDATORS {
+            validate_iceberg_compat_if_needed(
+                &table_config,
+                validator,
+                IcebergCompatValidationContext::TableConfiguration,
+            )?;
+        }
         #[cfg(feature = "adaptive-metadata-in-dev")]
         validate_iceberg_compat_if_needed(
             &table_config,
@@ -1480,8 +1476,9 @@ impl TableConfiguration {
     pub(crate) fn enabled_iceberg_compat_features(
         &self,
     ) -> impl Iterator<Item = TableFeature> + '_ {
-        [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
+        ICEBERG_COMPAT_VALIDATORS
             .into_iter()
+            .map(|validator| validator.version.as_table_feature())
             .filter(|feature| self.is_feature_enabled(feature))
     }
 

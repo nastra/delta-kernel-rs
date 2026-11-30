@@ -15,7 +15,7 @@ use crate::schema::StructField;
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
+    ICEBERG_COMPAT_VALIDATORS, IcebergCompatValidationContext, Operation, TableFeature,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
@@ -455,17 +455,13 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let effective_table_config = read_snapshot.table_configuration().clone();
 
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V3_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
+    for validator in ICEBERG_COMPAT_VALIDATORS {
+        validate_iceberg_compat_if_needed(
+            &effective_table_config,
+            validator,
+            IcebergCompatValidationContext::Write,
+        )?;
+    }
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_schema_changes = schema_changes.is_some();
@@ -541,10 +537,7 @@ fn apply_schema_changes(
     table_config: &TableConfiguration,
     changes: Vec<SchemaOperation>,
 ) -> Result<Metadata> {
-    let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
-        .into_iter()
-        .find(|feature| table_config.is_feature_enabled(feature));
-    if let Some(feature) = unsupported_iceberg_compat {
+    if let Some(feature) = table_config.enabled_iceberg_compat_features().next() {
         return Err(Error::Kernel(KernelError::unsupported(format!(
             "Schema changes are not yet supported on tables with {feature} enabled"
         ))));

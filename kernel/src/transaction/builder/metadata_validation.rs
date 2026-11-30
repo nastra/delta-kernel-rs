@@ -4,7 +4,7 @@
 use crate::schema::StructField;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, V2_VALIDATOR, V3_VALIDATOR,
+    ColumnMappingMode, ICEBERG_COMPAT_VALIDATORS, IcebergCompatValidationContext,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
@@ -22,7 +22,7 @@ const UNIVERSAL_FORMATS: [&str; 2] = ["hudi", "iceberg"];
 /// configuration checks, and the row-tracking column-name checks.
 pub(super) fn validate_metadata_for_write(table_config: &TableConfiguration) -> Result<()> {
     table_config.ensure_write_supported()?;
-    for validator in [&V2_VALIDATOR, &V3_VALIDATOR] {
+    for validator in ICEBERG_COMPAT_VALIDATORS {
         validate_iceberg_compat_if_needed(
             table_config,
             validator,

@@ -26,7 +26,7 @@ pub(crate) enum IcebergCompatVersion {
 }
 
 impl IcebergCompatVersion {
-    pub(super) fn as_table_feature(&self) -> TableFeature {
+    pub(crate) fn as_table_feature(&self) -> TableFeature {
         match self {
             Self::V2 => TableFeature::IcebergCompatV2,
             Self::V3 => TableFeature::IcebergCompatV3,
@@ -80,9 +80,14 @@ impl IcebergCompatCheck {
 /// Pairs an [`IcebergCompatVersion`] with the ordered list of invariants that
 /// run when that version is enabled.
 pub(crate) struct IcebergCompatValidator {
-    pub(super) version: IcebergCompatVersion,
+    pub(crate) version: IcebergCompatVersion,
     pub(super) checks: &'static [IcebergCompatCheck],
 }
+
+/// The IcebergCompat versions that metadata writes validate and that
+/// [`TableConfiguration::enabled_iceberg_compat_features`] reports.
+pub(crate) const ICEBERG_COMPAT_VALIDATORS: [&IcebergCompatValidator; 2] =
+    [&v2::V2_VALIDATOR, &v3::V3_VALIDATOR];
 
 pub(crate) fn validate_iceberg_compat_if_needed(
     tc: &TableConfiguration,
