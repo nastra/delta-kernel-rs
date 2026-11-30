@@ -17,14 +17,16 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
-    physical_to_logical_column_name_and_type, try_assign_flat_column_mapping_info,
-    validate_column_mapping_id,
+    ColumnMappingMode, TableFeature, physical_to_logical_column_name_and_type,
+    try_assign_flat_column_mapping_info,
 };
-use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
-use crate::transaction::schema_evolution::reject_generated_or_identity_metadata;
+use crate::transaction::schema_evolution::{
+    max_column_id_seed, metadata_with_schema, missing_max_column_id,
+    reject_generated_or_identity_metadata, reject_metadata_columns,
+    validate_max_column_id_property,
+};
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::utils::{FoldWithOption as _, require};
+use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
 /// Replaces the table schema with `schema` and returns the evolved metadata.
@@ -60,21 +62,9 @@ pub(crate) fn evolve_metadata_to_schema(
     let configured_max_column_id = table_config
         .table_properties()
         .column_mapping_max_column_id
-        .ok_or_else(|| {
-            KernelError::invalid_protocol(
-                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in \
-                 table properties",
-            )
-        })?;
-    validate_column_mapping_id(configured_max_column_id).map_err(|e| {
-        KernelError::invalid_protocol(format!(
-            "Table property `delta.columnMapping.maxColumnId`: {e}"
-        ))
-    })?;
-    // IDs up to this value may belong to existing or dropped fields. Take the schema's max too in
-    // case a non-conforming writer left the property stale.
-    let mut max_column_id =
-        configured_max_column_id.max(find_max_column_id_in_schema(&current_schema).unwrap_or(0));
+        .ok_or_else(missing_max_column_id)?;
+    validate_max_column_id_property(configured_max_column_id)?;
+    let mut max_column_id = max_column_id_seed(configured_max_column_id, &current_schema);
 
     // Like Java's `SchemaUtils.validateSchema`: dropping every column would leave a table that can
     // no longer be scanned, and re-added columns get fresh identities, so the data would be lost.
@@ -85,15 +75,7 @@ pub(crate) fn evolve_metadata_to_schema(
         )
     );
     for field in schema.fields() {
-        require!(
-            !field.is_metadata_column(),
-            KernelError::schema(format!(
-                "Cannot update the schema: '{}' is a metadata column, which is not allowed in a \
-                 table schema",
-                field.name()
-            ))
-        );
-        StructType::ensure_no_metadata_columns_in_field(field)?;
+        reject_metadata_columns(field)?;
     }
     let mut current_ids = HashSet::new();
     for_each_struct_field(&current_schema, |field| {
@@ -130,14 +112,7 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
 
     let new_max_column_id = (max_column_id > configured_max_column_id).then_some(max_column_id);
-    let metadata = table_config
-        .metadata()
-        .clone()
-        .with_schema(Arc::new(schema))?
-        .fold_with(new_max_column_id, |metadata, id| {
-            metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
-        });
-    Ok(metadata)
+    metadata_with_schema(table_config, Arc::new(schema), new_max_column_id)
 }
 
 /// Rejects a schema change after which a column reference of the final table configuration no
