@@ -69,6 +69,7 @@ fn add_field(parent: &mut StructType, field: StructField, parent_path: String) -
     Ok(())
 }
 
+// Unlike `for_each_column_field_in`, this also visits the fields inside variant and file values.
 struct AddedFieldMetadataValidator;
 
 impl<'a> SchemaTransform<'a> for AddedFieldMetadataValidator {
@@ -97,33 +98,30 @@ fn reject_generated_or_identity_metadata(field: &StructField) -> KernelResult<()
 /// Validates a field that a schema change adds at `path`, including its nested fields.
 ///
 /// Existing data files do not contain the field, so readers must be able to return NULL for it and
-/// every field nested in it.
-pub(crate) fn validate_new_field(field: &StructField, path: &ColumnName) -> KernelResult<()> {
+/// every field nested in it. `extra` applies further rules to each of these fields; it receives
+/// the field and its name for error messages.
+pub(crate) fn validate_new_field(
+    field: &StructField,
+    path: &ColumnName,
+    mut extra: impl FnMut(&StructField, &str) -> KernelResult<()>,
+) -> KernelResult<()> {
     reject_generated_or_identity_metadata(field)?;
     reject_metadata_columns(field)?;
     for_each_column_field_in(field, |nested| {
+        // `for_each_column_field_in` passes `field` itself first.
+        let name = if std::ptr::eq(nested, field) {
+            format!("'{path}'")
+        } else {
+            format!("'{}' under '{path}'", nested.name())
+        };
         require!(
             nested.is_nullable(),
             KernelError::schema(format!(
-                "Cannot add non-nullable field {}: existing data files do not contain it",
-                describe_new_field(nested, field, path)
+                "Cannot add non-nullable field {name}: existing data files do not contain it"
             ))
         );
-        Ok(())
+        extra(nested, &name)
     })
-}
-
-/// Names `nested`, a field of the new field `root` at `path`, in an error message.
-pub(crate) fn describe_new_field(
-    nested: &StructField,
-    root: &StructField,
-    path: &ColumnName,
-) -> String {
-    if std::ptr::eq(nested, root) {
-        format!("'{path}'")
-    } else {
-        format!("'{}' under '{path}'", nested.name())
-    }
 }
 
 fn set_field_nullable(parent: &mut StructType, name: &str) -> KernelResult<()> {
@@ -174,7 +172,7 @@ pub(crate) fn apply_schema_operations(
             SchemaOperation::AddColumn { parent, field } => {
                 let parent_path = parent.as_ref().map_or(&[][..], ColumnName::path);
                 let field_path = parent_path.iter().chain([field.name()]).cloned();
-                validate_new_field(&field, &ColumnName::new(field_path))?;
+                validate_new_field(&field, &ColumnName::new(field_path), |_, _| Ok(()))?;
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = match column_ids.as_mut() {

@@ -17,9 +17,9 @@ use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnIdAllocator, ColumnMappingMode, TableFeature};
 use crate::transaction::schema_evolution::{
-    describe_new_field, metadata_with_schema, reject_metadata_columns, validate_new_field,
+    metadata_with_schema, reject_metadata_columns, validate_new_field,
 };
-use crate::transforms::{for_each_column_field, for_each_column_field_in};
+use crate::transforms::for_each_column_field;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -224,9 +224,7 @@ fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructFiel
 
 /// Validates a field that is new in the updated schema, including its nested fields.
 fn validate_added_field(field: &StructField, path: &ColumnName) -> KernelResult<()> {
-    validate_new_field(field, path)?;
-    for_each_column_field_in(field, |nested| {
-        let name = describe_new_field(nested, field, path);
+    validate_new_field(field, path, |nested, name| {
         require!(
             nested
                 .get_config_value(&ColumnMetadataKey::CurrentDefault)
