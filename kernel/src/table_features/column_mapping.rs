@@ -522,7 +522,8 @@ pub(crate) fn assign_missing_nested_ids(
     *max_id = (*max_id).max(find_max_column_id_in_schema(schema).unwrap_or(0));
     let max_id_before = *max_id;
     let with_nested_ids = assign_nested_cm_ids(schema, max_id)?;
-    // Every assigned id advances `max_id`, so an unchanged `max_id` means an unchanged schema.
+    // Every assigned id advances `max_id`, and the seed above already covers every recorded id
+    // (including file sub-field reservations), so `max_id` moves exactly when an id is assigned.
     Ok((*max_id != max_id_before).then_some(with_nested_ids))
 }
 
