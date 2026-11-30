@@ -242,7 +242,7 @@ mod tests {
     }
 
     /// Returns the read metadata with `changes` applied: `Some` sets a key, `None` removes it.
-    fn with_configuration(
+    fn metadata_with_changes(
         read_config: &TableConfiguration,
         changes: &[(&str, Option<&str>)],
     ) -> Metadata {
@@ -323,7 +323,8 @@ mod tests {
     ) {
         let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
         let protocol = Protocol::try_new_legacy(reader_version, 2).unwrap();
-        let read_config = with_pm(snapshot.table_configuration(), None, Some(protocol));
+        let read_config =
+            with_protocol_and_metadata(snapshot.table_configuration(), None, Some(protocol));
 
         let prepared = add_column(&read_config, added).unwrap();
 
@@ -397,7 +398,7 @@ mod tests {
             writer_features,
         )
         .unwrap();
-        let read_config = with_pm(&created, None, Some(protocol));
+        let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
 
         let prepared = add_column(&read_config, collated_string_field()).unwrap();
 
@@ -421,7 +422,7 @@ mod tests {
             [TableFeature::AppendOnly, TableFeature::ColumnMapping],
         )
         .unwrap();
-        let read_config = with_pm(loaded, None, Some(protocol));
+        let read_config = with_protocol_and_metadata(loaded, None, Some(protocol));
 
         let prepared = add_column(
             &read_config,
@@ -446,7 +447,7 @@ mod tests {
     }
 
     /// Returns `config` with its metadata and/or protocol replaced.
-    fn with_pm(
+    fn with_protocol_and_metadata(
         config: &TableConfiguration,
         metadata: Option<Metadata>,
         protocol: Option<Protocol>,
@@ -554,7 +555,7 @@ mod tests {
             StructField::nullable("v", DataType::unshredded_variant()),
         ]));
         let read_config = create_test_table(schema, &[]);
-        let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
+        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
@@ -623,8 +624,8 @@ mod tests {
             metadata =
                 metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, max_id.to_string());
         }
-        let read_config = with_pm(&created, Some(metadata), None);
-        let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
+        let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
+        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
@@ -671,7 +672,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let read_config = create_test_table(test_schema_flat(), create_properties);
-        let requested = with_configuration(&read_config, changes);
+        let requested = metadata_with_changes(&read_config, changes);
         assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, has_schema_changes),
             expected,
@@ -735,7 +736,7 @@ mod tests {
     #[test]
     fn uniform_rejects_iceberg_compat_value_that_does_not_parse_as_true() {
         let read_config = iceberg_compat_v2_table();
-        let requested = with_configuration(
+        let requested = metadata_with_changes(
             &read_config,
             &[
                 (ENABLE_ICEBERG_COMPAT_V2, Some("TRUE")),
@@ -760,9 +761,9 @@ mod tests {
             ArrayType::new(DataType::INTEGER, true),
         )]));
         let created = create_test_table(schema, create_properties);
-        let read_config = with_pm(
+        let read_config = with_protocol_and_metadata(
             &created,
-            Some(with_configuration(
+            Some(metadata_with_changes(
                 &created,
                 &[
                     (COLUMN_MAPPING_MODE, Some("name")),
@@ -773,7 +774,7 @@ mod tests {
         );
         assert!(!read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
 
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
         let config = &prepared.table_config;
@@ -812,13 +813,13 @@ mod tests {
             .clone()
             .with_schema(Arc::new(stripped))
             .unwrap();
-        let read_config = with_pm(&created, Some(metadata), None);
+        let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
         let read_max_id = read_config
             .table_properties()
             .column_mapping_max_column_id
             .unwrap();
 
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
         let config = &prepared.table_config;
@@ -850,7 +851,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
         assert_eq!(
             prepared.table_config.logical_schema(),
@@ -874,8 +875,8 @@ mod tests {
         let mut writer_features = protocol.writer_features().unwrap().to_vec();
         writer_features.push(TableFeature::DeletionVectors);
         let protocol = Protocol::try_new_modern(reader_features, writer_features).unwrap();
-        let read_config = with_pm(&created, None, Some(protocol));
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, false),
             "Table features [deletionVectors] are incompatible with icebergCompatV2",
@@ -893,7 +894,7 @@ mod tests {
         #[case] expected_error: Option<&str>,
     ) {
         let read_config = iceberg_compat_v2_table();
-        let requested = with_configuration(&read_config, changes);
+        let requested = metadata_with_changes(&read_config, changes);
         let result = prepare_update_table_metadata(&read_config, requested, false);
         match expected_error {
             Some(expected) => assert_result_error_with_message(result, expected),
@@ -926,7 +927,7 @@ mod tests {
             to_stable(protocol.writer_features().unwrap()),
         )
         .unwrap();
-        let read_config = with_pm(&created, None, Some(protocol));
+        let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
         assert!(read_config.is_feature_supported(&TableFeature::FileType));
         assert!(!read_config.is_feature_supported(&TableFeature::FileTypePreview));
         read_config
@@ -936,10 +937,10 @@ mod tests {
 
     #[rstest]
     #[case::property_added(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, with_configuration(c, &[("app.key", Some("value"))]), false)
+        prepare_update_table_metadata(c, metadata_with_changes(c, &[("app.key", Some("value"))]), false)
     })]
     #[case::property_removed(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, with_configuration(c, &[("app.owner", None)]), false)
+        prepare_update_table_metadata(c, metadata_with_changes(c, &[("app.owner", None)]), false)
     })]
     #[case::string_column_added(|c: &TableConfiguration| {
         add_column(c, StructField::nullable("added", DataType::STRING))
@@ -978,10 +979,10 @@ mod tests {
             .table_properties()
             .column_mapping_max_column_id
             .unwrap();
-        let stale = with_configuration(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, Some("1"))]);
-        let read_config = with_pm(&created, Some(stale), None);
+        let stale = metadata_with_changes(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, Some("1"))]);
+        let read_config = with_protocol_and_metadata(&created, Some(stale), None);
 
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
         assert_eq!(
@@ -1003,7 +1004,7 @@ mod tests {
         let read_config = snapshot.table_configuration().clone();
         assert_eq!(read_config.protocol().min_reader_version(), 1);
         assert_eq!(read_config.protocol().min_writer_version(), 2);
-        let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
+        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
@@ -1094,8 +1095,8 @@ mod tests {
             .clone()
             .with_schema(Arc::new(schema))
             .unwrap();
-        let read_config = with_pm(&created, Some(metadata), None);
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, false),
             "is reserved for internal use",
