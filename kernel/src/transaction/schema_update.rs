@@ -406,9 +406,12 @@ fn validate_partition_columns_unchanged(
         else {
             continue;
         };
-        let Some(id) = current.column_mapping_id() else {
-            continue;
-        };
+        // Column mapping is enabled, so a partition field without an ID means a corrupt schema.
+        let id = current.column_mapping_id().ok_or_else(|| {
+            KernelError::invalid_protocol(format!(
+                "Partition column '{column}' has no column mapping id"
+            ))
+        })?;
         // Compare with the current field's name: the metadata may spell the column in another
         // case. Matching by ID also rejects dropping the column and re-adding one with the same
         // name, whose new physical name would orphan the existing partition values.
