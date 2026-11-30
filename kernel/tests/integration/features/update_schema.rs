@@ -1266,6 +1266,74 @@ async fn updated_schema_keeps_type_change_history_omitted_by_the_caller() -> del
     Ok(())
 }
 
+#[tokio::test]
+async fn updated_schema_widens_again_keeping_the_history() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create(
+        &table_path,
+        engine.as_ref(),
+        schema_ref! { nullable "b": BYTE },
+        &[("delta.columnMapping.mode", "name"), TYPE_WIDENING],
+        None,
+    )?;
+    let snapshot = write_batch_to_table(
+        &snapshot,
+        engine.as_ref(),
+        batch_from_json(&snapshot, r#"{"b": 1}"#),
+        HashMap::new(),
+    )
+    .await?;
+    let widen_b = |snapshot: &Snapshot, data_type: DataType| {
+        with_fields(retype(&snapshot.schema(), "b", data_type))
+    };
+    let snapshot = update_schema(
+        &snapshot,
+        engine.as_ref(),
+        widen_b(&snapshot, DataType::SHORT),
+    )?;
+    let snapshot = write_batch_to_table(
+        &snapshot,
+        engine.as_ref(),
+        batch_from_json(&snapshot, r#"{"b": 300}"#),
+        HashMap::new(),
+    )
+    .await?;
+    // `retype` keeps the field's metadata, so the caller supplies the existing history.
+    let snapshot = update_schema(
+        &snapshot,
+        engine.as_ref(),
+        widen_b(&snapshot, DataType::INTEGER),
+    )?;
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        type_changes(&field(&reloaded.schema(), "b")),
+        Some(&MetadataValue::Other(serde_json::json!([
+            { "fromType": "byte", "toType": "short" },
+            { "fromType": "short", "toType": "integer" }
+        ])))
+    );
+    assert_eq!(
+        field(&reloaded.schema(), "b"),
+        field(&snapshot.schema(), "b")
+    );
+    // Files written as byte and as short both read back as integer.
+    let batches = read_scan(&reloaded.scan_builder().build()?, engine.clone())?;
+    let mut values: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    values.sort();
+    assert_eq!(values, [1, 300]);
+    Ok(())
+}
+
 #[rstest]
 #[case::not_enabled(
     false,
