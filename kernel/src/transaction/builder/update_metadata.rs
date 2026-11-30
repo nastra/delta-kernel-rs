@@ -448,28 +448,32 @@ mod tests {
     }
 
     #[rstest]
-    #[case::writer_only_feature_keeps_legacy_reader(1, collated_string_field(), 1, None)]
+    #[case::writer_only_feature_keeps_legacy_reader(
+        1,
+        collated_string_field(),
+        TableFeature::Collations,
+        1,
+        None
+    )]
     #[case::reader_writer_feature_on_reader_2_writer_2(
         2,
         StructField::nullable("added", DataType::TIMESTAMP_NTZ),
+        TableFeature::TimestampWithoutTimezone,
         TABLE_FEATURES_MIN_READER_VERSION,
         Some(vec![TableFeature::TimestampWithoutTimezone])
     )]
     fn schema_change_on_legacy_writer_2_protocol_upgrades_to_writer_7(
         #[case] reader_version: i32,
         #[case] added: StructField,
+        #[case] expected_added: TableFeature,
         #[case] expected_reader_version: i32,
         #[case] expected_reader_features: Option<Vec<TableFeature>>,
     ) {
         let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
-        let loaded = snapshot.table_configuration();
-        let read_config = TableConfiguration::try_new(
-            loaded.metadata().clone(),
+        let read_config = with_protocol(
+            snapshot.table_configuration(),
             Protocol::try_new_legacy(reader_version, 2).unwrap(),
-            loaded.table_root().clone(),
-            loaded.version(),
-        )
-        .unwrap();
+        );
 
         let prepared = add_column(&read_config, added).unwrap();
 
@@ -485,10 +489,65 @@ mod tests {
             expected_reader_features.as_deref()
         );
         let writer_features = protocol.writer_features().unwrap();
+        assert!(writer_features.contains(&expected_added), "{expected_added} not added");
+        assert!(
+            expected_added
+                .alternate_form()
+                .is_none_or(|other| !writer_features.contains(&other))
+        );
         for retained in [TableFeature::AppendOnly, TableFeature::Invariants] {
             assert!(writer_features.contains(&retained), "{retained} was dropped");
         }
         assert!(!writer_features.contains(&TableFeature::ColumnMapping));
+    }
+
+    /// Runs under default features, unlike the add-column test on the same reader-2/writer-5
+    /// table, which needs `check-constraints-in-dev` to write.
+    #[test]
+    fn upgrade_protocol_keeps_supported_implied_legacy_reader_features() {
+        let (_engine, snapshot, _tempdir) =
+            load_test_table("cdf-column-mapping-name-mode").unwrap();
+        let read_config = snapshot.table_configuration();
+        assert_eq!(read_config.protocol().min_reader_version(), 2);
+        assert!(read_config.is_feature_supported(&TableFeature::ColumnMapping));
+        let ntz = TableFeature::TimestampWithoutTimezone;
+
+        let protocol = upgrade_protocol(read_config, vec![ntz.clone()], vec![ntz.clone()]).unwrap();
+
+        let mut reader_features = protocol.reader_features().unwrap().to_vec();
+        reader_features.sort_by_key(|feature| feature.to_string());
+        assert_eq!(reader_features, [TableFeature::ColumnMapping, ntz]);
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::ColumnMapping)
+        );
+    }
+
+    #[test]
+    fn collated_column_on_preview_collations_table_keeps_protocol() {
+        let created = create_test_table(test_schema_flat(), &[]);
+        let protocol = created.protocol();
+        let mut writer_features = protocol.writer_features().unwrap().to_vec();
+        writer_features.extend([TableFeature::CollationsPreview, TableFeature::DomainMetadata]);
+        let read_config = with_protocol(
+            &created,
+            Protocol::try_new_modern(protocol.reader_features().unwrap().to_vec(), writer_features)
+                .unwrap(),
+        );
+
+        let prepared = add_column(&read_config, collated_string_field()).unwrap();
+
+        assert!(!prepared.should_emit_protocol);
+        assert!(
+            !prepared
+                .table_config
+                .protocol()
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::Collations)
+        );
     }
 
     #[test]
@@ -527,6 +586,10 @@ mod tests {
                 TableFeature::TimestampWithoutTimezone
             ]
         );
+    }
+
+    fn with_protocol(config: &TableConfiguration, protocol: Protocol) -> TableConfiguration {
+        TableConfiguration::try_new_from(config, None, Some(protocol), config.version()).unwrap()
     }
 
     fn collated_string_field() -> StructField {

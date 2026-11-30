@@ -1233,8 +1233,20 @@ fn check_iceberg_native_v4_allowed_writer_features(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use strum::IntoEnumIterator as _;
 
     use super::*;
+
+    #[test]
+    fn alternate_form_pairs_features_symmetrically() {
+        for feature in TableFeature::iter() {
+            if let Some(other) = feature.alternate_form() {
+                assert_ne!(other, feature);
+                assert_eq!(other.alternate_form().as_ref(), Some(&feature), "{feature}");
+                assert_eq!(other.feature_type(), feature.feature_type(), "{feature}");
+            }
+        }
+    }
 
     #[test]
     fn test_unknown_features() {
@@ -1392,8 +1404,6 @@ mod tests {
 
     #[test]
     fn test_roundtrip_table_features() {
-        use strum::IntoEnumIterator as _;
-
         for feature in TableFeature::iter() {
             let expected = match feature {
                 TableFeature::AppendOnly => "appendOnly",
