@@ -152,12 +152,9 @@ pub(crate) fn apply_schema_operations(
     for op in operations {
         let mut root = DataType::from(schema);
         match op {
-            // Protocol feature checks for the field's data type (e.g. `timestampNtz`) happen
-            // later when the caller builds a new TableConfiguration from the evolved schema --
-            // the alter is rejected if the table doesn't already have the required feature
-            // enabled. This matches Spark, which also rejects with
-            // `DELTA_FEATURES_REQUIRE_MANUAL_ENABLEMENT` and requires the user to enable the
-            // feature explicitly before adding such a column.
+            // The caller derives the protocol features the field's data type needs (e.g.
+            // `timestampNtz`) in `prepare_update_table_metadata`, which also validates the final
+            // table configuration.
             SchemaOperation::AddColumn { parent, field } => {
                 reject_generated_or_identity_metadata(&field)?;
                 reject_metadata_columns(&field)?;
@@ -230,7 +227,7 @@ pub(crate) fn apply_schema_operations(
     })
 }
 
-/// Applies schema changes and returns the evolved metadata and logical schema.
+/// Applies schema changes and returns the evolved metadata.
 ///
 /// The result is not validated against the table protocol; callers derive any required protocol
 /// features and validate the final table configuration.
@@ -242,7 +239,7 @@ pub(crate) fn apply_schema_operations(
 pub(crate) fn evolve_metadata(
     table_config: &TableConfiguration,
     operations: Vec<SchemaOperation>,
-) -> KernelResult<(Metadata, SchemaRef)> {
+) -> KernelResult<Metadata> {
     let schema = Arc::unwrap_or_clone(table_config.logical_schema());
     let column_mapping_mode = table_config.column_mapping_mode();
     let current_max_column_id = table_config.table_properties().column_mapping_max_column_id;
@@ -273,9 +270,7 @@ pub(crate) fn evolve_metadata(
         evolved_schema
     };
 
-    let evolved_metadata =
-        metadata_with_schema(table_config, evolved_schema.clone(), new_max_column_id)?;
-    Ok((evolved_metadata, evolved_schema))
+    metadata_with_schema(table_config, evolved_schema, new_max_column_id)
 }
 
 /// Returns the table metadata with `schema`, and with `delta.columnMapping.maxColumnId` set to

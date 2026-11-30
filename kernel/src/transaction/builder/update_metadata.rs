@@ -3,38 +3,30 @@
 //! [`prepare_update_table_metadata`] takes the requested metadata of an update (the read
 //! snapshot's metadata with the schema and property changes applied), derives the protocol
 //! features that the final schema requires, validates the transition from the read snapshot, and
-//! validates the final table configuration. It mirrors the update path of Delta Kernel Java's
-//! `TransactionMetadataFactory`.
+//! validates the final table configuration.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::create_table::{
-    ValidatedTableProperties, maybe_enable_collations, maybe_enable_file_type_preview,
-    maybe_enable_timestamp_ntz, maybe_enable_variant_type,
-};
 use crate::actions::{Metadata, Protocol};
-use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField, StructType};
+use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, LEGACY_WRITER_FEATURES,
-    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
-    V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, assign_column_mapping_metadata,
-    assign_nested_cm_ids, drop_column_mapping_metadata, ensure_domain_metadata_dependency,
-    extract_enabled_reader_features, find_max_column_id_in_schema,
-    get_column_mapping_mode_from_properties, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, FeatureType, IcebergCompatValidationContext, LEGACY_WRITER_FEATURES,
+    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
+    TableFeature, V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, add_schema_required_features,
+    assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
+    check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
+    extract_enabled_reader_features, get_column_mapping_mode_from_properties,
+    validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
-    COLUMN_MAPPING_MAX_COLUMN_ID, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
-    ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-    MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties,
+    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    UNIVERSAL_FORMAT_ENABLED_FORMATS,
 };
-use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Result};
 
-/// Universal formats (UniForm) the table is converted to, as a comma-separated list.
-const UNIVERSAL_FORMAT_ENABLED_FORMATS: &str = "delta.universalFormat.enabledFormats";
 /// The values `delta.universalFormat.enabledFormats` may list.
 const UNIVERSAL_FORMATS: [&str; 2] = ["hudi", "iceberg"];
 
@@ -50,10 +42,10 @@ pub(super) struct PreparedUpdateTableMetadata {
 ///
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
 /// applied. The result retains every protocol feature of `read_config` and adds the features the
-/// final schema requires (`timestampNtz`, `variantType`, `collations`, `fileType-preview`), using
-/// the same rules as CREATE TABLE. The protocol changes only when a feature is added.
+/// final schema requires, using the same rules as CREATE TABLE, plus `columnMapping` when name
+/// mode is enabled. The protocol changes only when a feature is added.
 ///
-/// Transitions from `read_config` follow Java Kernel:
+/// Supported transitions from `read_config`:
 /// - The column mapping mode may only change from `none` to `name`, and not together with a schema
 ///   change. Enabling `name` assigns ids to the existing fields and uses their current names as
 ///   physical names, since the existing data files were written with those names.
@@ -61,7 +53,8 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// - When column mapping and IcebergCompat V2 or V3 are enabled, array and map slots without
 ///   `delta.columnMapping.nested.ids` are assigned ids.
 ///
-/// The final configuration must be writable by Kernel and pass the IcebergCompat write checks, the
+/// The final configuration must be writable by Kernel and pass the IcebergCompat write checks
+/// (including the rejection of `deletionVectors` support on `icebergCompatV2` tables), the
 /// row-tracking column-name checks, and the UniForm configuration checks.
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
@@ -89,30 +82,22 @@ pub(super) fn prepare_update_table_metadata(
         requested.with_schema(schema.clone())?
     };
 
-    let mut derived = ValidatedTableProperties {
-        properties: HashMap::new(),
-        reader_features: Vec::new(),
-        writer_features: Vec::new(),
-    };
+    let mut reader_features = Vec::new();
+    let mut writer_features = Vec::new();
     if enables_column_mapping {
         add_feature_to_lists(
             TableFeature::ColumnMapping,
-            &mut derived.reader_features,
-            &mut derived.writer_features,
+            &mut reader_features,
+            &mut writer_features,
         );
     }
-    maybe_enable_variant_type(&schema, &mut derived);
-    maybe_enable_timestamp_ntz(&schema, &mut derived);
-    maybe_enable_collations(&schema, &mut derived);
-    maybe_enable_file_type_preview(&schema, &mut derived);
-    let ValidatedTableProperties {
-        mut reader_features,
-        mut writer_features,
-        ..
-    } = derived;
+    add_schema_required_features(&schema, &mut reader_features, &mut writer_features);
     ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
-    reader_features.retain(|feature| !is_already_supported(read_config, feature));
-    writer_features.retain(|feature| !is_already_supported(read_config, feature));
+    // Either form of a preview/stable feature satisfies a derived feature: adding the stable form
+    // next to a supported preview could break clients that only understand the preview, and adding
+    // the preview next to a supported stable form would upgrade the protocol on every update.
+    reader_features.retain(|feature| !read_config.is_feature_supported_in_any_form(feature));
+    writer_features.retain(|feature| !read_config.is_feature_supported_in_any_form(feature));
     let should_emit_protocol = !writer_features.is_empty();
     let metadata = requested.with_configuration(configuration);
     let table_config = if should_emit_protocol {
@@ -125,15 +110,15 @@ pub(super) fn prepare_update_table_metadata(
     } else {
         TableConfiguration::try_new_with_schema(read_config, metadata, schema)?
     };
-    validate_final_configuration(read_config, &table_config)?;
+    validate_final_configuration(&table_config)?;
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
     })
 }
 
-/// Reads a boolean table property the way Java's `TableConfig` does (`Boolean.parseBoolean`), so
-/// that a value such as `TRUE` cannot slip past the transition checks.
+/// Reads a boolean table property case-insensitively, so that a value such as `TRUE` cannot slip
+/// past the transition checks.
 fn is_property_true(configuration: &HashMap<String, String>, key: &str) -> bool {
     configuration
         .get(key)
@@ -146,31 +131,6 @@ fn is_iceberg_compat_enabled(configuration: &HashMap<String, String>) -> bool {
         .any(|key| is_property_true(configuration, key))
 }
 
-/// Returns `true` if `table_config` supports `feature` or the other form of a feature that has
-/// both a preview and a stable form. Either form satisfies a derived feature: adding the stable
-/// form next to a supported preview could break clients that only understand the preview, and
-/// adding the preview next to a supported stable form would upgrade the protocol on every update,
-/// including property-only ones.
-fn is_already_supported(table_config: &TableConfiguration, feature: &TableFeature) -> bool {
-    let other_form = match feature {
-        TableFeature::VariantType => Some(TableFeature::VariantTypePreview),
-        TableFeature::VariantTypePreview => Some(TableFeature::VariantType),
-        TableFeature::VariantShredding => Some(TableFeature::VariantShreddingPreview),
-        TableFeature::VariantShreddingPreview => Some(TableFeature::VariantShredding),
-        TableFeature::TypeWidening => Some(TableFeature::TypeWideningPreview),
-        TableFeature::TypeWideningPreview => Some(TableFeature::TypeWidening),
-        TableFeature::Collations => Some(TableFeature::CollationsPreview),
-        TableFeature::CollationsPreview => Some(TableFeature::Collations),
-        TableFeature::FileType => Some(TableFeature::FileTypePreview),
-        TableFeature::FileTypePreview => Some(TableFeature::FileType),
-        TableFeature::CatalogManaged => Some(TableFeature::CatalogOwnedPreview),
-        TableFeature::CatalogOwnedPreview => Some(TableFeature::CatalogManaged),
-        _ => None,
-    };
-    table_config.is_feature_supported(feature)
-        || other_form.is_some_and(|other| table_config.is_feature_supported(&other))
-}
-
 /// Rejects configuration transitions that Kernel does not support on existing tables.
 fn validate_transitions(
     read_config: &TableConfiguration,
@@ -178,8 +138,6 @@ fn validate_transitions(
     has_schema_changes: bool,
 ) -> KernelResult<()> {
     let old_configuration = read_config.metadata().configuration();
-    // Java: `ColumnMapping.verifyColumnMappingChange` and, for schema evolution,
-    // `TransactionMetadataFactory.validateMetadataChangeAndApplyTypeWidening`.
     let old_mode = get_column_mapping_mode_from_properties(old_configuration)?;
     let new_mode = get_column_mapping_mode_from_properties(new_configuration)?;
     if old_mode != new_mode {
@@ -194,8 +152,8 @@ fn validate_transitions(
             ));
         }
     }
-    // Java: `RowTracking.throwIfRowTrackingToggled`. Enabling requires backfilling row ids and row
-    // commit versions, and disabling cannot be undone.
+    // Enabling requires backfilling row ids and row commit versions, and disabling cannot be
+    // undone.
     if is_property_true(old_configuration, ENABLE_ROW_TRACKING)
         != is_property_true(new_configuration, ENABLE_ROW_TRACKING)
     {
@@ -203,7 +161,6 @@ fn validate_transitions(
             "Row tracking support cannot be changed once the table is created.",
         ));
     }
-    // Java: `IcebergCompatV3MetadataValidatorAndUpdater.validateIcebergCompatV3Change`.
     match (
         is_property_true(old_configuration, ENABLE_ICEBERG_COMPAT_V3),
         is_property_true(new_configuration, ENABLE_ICEBERG_COMPAT_V3),
@@ -219,15 +176,9 @@ fn validate_transitions(
     }
 }
 
-/// Validates the configuration an update commits. Java runs the equivalent checks on the effective
-/// metadata and protocol of every update.
-fn validate_final_configuration(
-    read_config: &TableConfiguration,
-    table_config: &TableConfiguration,
-) -> Result<()> {
-    // Java: `TableFeatures.validateKernelCanWriteToTable`.
+/// Validates the configuration an update commits.
+fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
     table_config.ensure_write_supported()?;
-    // Java: `performIcebergCompatUpgradesAndValidation`.
     for validator in [&V2_VALIDATOR, &V3_VALIDATOR] {
         validate_iceberg_compat_if_needed(
             table_config,
@@ -235,54 +186,38 @@ fn validate_final_configuration(
             IcebergCompatValidationContext::Write,
         )?;
     }
-    validate_iceberg_compat_v2_without_deletion_vectors(read_config, table_config)?;
+    // Only metadata updates run this check; CREATE TABLE still accepts inactive deletion vectors
+    // (upstream #3225). The final protocol retains every feature of the read protocol, so this also
+    // rejects deletion vectors that only the read protocol supports.
+    check_no_deletion_vectors_support(table_config)?;
     validate_universal_format(table_config.metadata().configuration())?;
     validate_row_tracking_column_names(table_config)?;
     Ok(())
 }
 
-/// Rejects `icebergCompatV2` when the final or the read protocol supports `deletionVectors`, as
-/// Java's `IcebergCompatMetadataValidatorAndUpdater.CHECK_HAS_NO_DELETION_VECTORS` does. Files
-/// written while deletion vectors were enabled may still carry them, so support is enough to
-/// reject.
-fn validate_iceberg_compat_v2_without_deletion_vectors(
-    read_config: &TableConfiguration,
-    table_config: &TableConfiguration,
-) -> KernelResult<()> {
-    let supports_deletion_vectors = [read_config, table_config]
-        .iter()
-        .any(|config| config.is_feature_supported(&TableFeature::DeletionVectors));
-    if table_config.is_feature_enabled(&TableFeature::IcebergCompatV2) && supports_deletion_vectors
-    {
-        return Err(KernelError::unsupported(format!(
-            "Table features [{}] are incompatible with {}.",
-            TableFeature::DeletionVectors,
-            TableFeature::IcebergCompatV2
-        )));
-    }
-    Ok(())
-}
-
 /// Requires exactly one of `icebergCompatV2` and `icebergCompatV3` to be enabled when
 /// `delta.universalFormat.enabledFormats` contains `iceberg`, and at most one whenever the property
-/// is set, and rejects values other than `iceberg` and `hudi`. Mirrors Java's
-/// `IcebergUniversalFormatMetadataValidatorAndUpdater.validate`.
+/// is set, and rejects values other than `iceberg` and `hudi`.
 fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelResult<()> {
-    let Some(formats) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
+    let Some(value) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
         return Ok(());
     };
-    // Java: `TableConfig.UNIVERSAL_FORMAT_ENABLED_FORMATS` accepts only these values.
-    if !formats.is_empty()
-        && formats
-            .split(',')
-            .any(|format| !UNIVERSAL_FORMATS.contains(&format.trim()))
+    // Trailing empty segments are dropped, as Java's `String.split` does, so `iceberg,` is valid.
+    let mut segments: Vec<&str> = value.split(',').collect();
+    while segments.last() == Some(&"") {
+        segments.pop();
+    }
+    let formats: Vec<&str> = segments.into_iter().map(str::trim).collect();
+    if formats
+        .iter()
+        .any(|format| !UNIVERSAL_FORMATS.contains(format))
     {
         return Err(KernelError::generic(format!(
-            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': '{formats}'. \
+            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': '{value}'. \
              Each value must be in the set: {UNIVERSAL_FORMATS:?}"
         )));
     }
-    let iceberg_enabled = formats.split(',').any(|format| format.trim() == "iceberg");
+    let iceberg_enabled = formats.contains(&"iceberg");
     let compat_keys = [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3];
     let enabled_compat_count = compat_keys
         .iter()
@@ -307,9 +242,7 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
 
 /// Requires materialized row-tracking column names when row tracking is enabled, and rejects
 /// configured names that equal a top-level logical or physical column name, whether or not row
-/// tracking is enabled. Mirrors Java's
-/// `MaterializedRowTrackingColumn.validateRowTrackingConfigsNotMissing` and
-/// `MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema`.
+/// tracking is enabled.
 fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> KernelResult<()> {
     let configuration = table_config.metadata().configuration();
     let row_tracking_enabled = is_property_true(configuration, ENABLE_ROW_TRACKING);
@@ -327,8 +260,8 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
             }
             continue;
         };
-        // Java's `ColumnMapping.getPhysicalName` reads a physical-name annotation whenever it is
-        // present, including one left over on a table with column mapping disabled.
+        // Other writers resolve a physical-name annotation whenever it is present, including one
+        // left over on a table with column mapping disabled.
         let conflicts = |field: &StructField| {
             let annotated =
                 match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
@@ -348,81 +281,13 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
     Ok(())
 }
 
-/// Assigns column-mapping ids and physical names to every field of `schema` and records the new
-/// `delta.columnMapping.maxColumnId` in `configuration`. Each physical name is the field's current
-/// name, as in Java's `ColumnMapping.assignColumnIdAndPhysicalNameToField` with
-/// `isNewTable = false`.
-///
-/// Column-mapping annotations left over from earlier history are dropped first: with mapping
-/// disabled they do not describe the data files, which were written with the field names.
-fn assign_column_mapping_to_existing_fields(
-    schema: &StructType,
-    configuration: &mut HashMap<String, String>,
-) -> KernelResult<SchemaRef> {
-    /// Sets each field's physical name to its name. Variant and file sub-fields are left as they
-    /// are, as CREATE TABLE does.
-    struct FieldNameAsPhysicalName;
-    impl<'a> SchemaTransform<'a> for FieldNameAsPhysicalName {
-        transform_output_type!(|'a, T| Cow<'a, T>);
-        fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
-            let mut field = field.clone();
-            field.data_type = self.transform(&field.data_type).into_owned();
-            field.metadata.insert(
-                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref().into(),
-                MetadataValue::String(field.name.clone()),
-            );
-            Cow::Owned(field)
-        }
-        fn transform_variant(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
-            Cow::Borrowed(stype)
-        }
-        fn transform_file(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
-            Cow::Borrowed(stype)
-        }
-    }
-    let schema = drop_column_mapping_metadata(schema);
-    let schema = FieldNameAsPhysicalName
-        .transform_struct(&schema)
-        .into_owned();
-    let mut max_id = TableProperties::from(configuration.iter())
-        .column_mapping_max_column_id
-        .unwrap_or(0);
-    let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
-    configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
-    Ok(Arc::new(schema))
-}
-
-/// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped `schema`
-/// that have none, as Java's `ColumnMapping.rewriteFieldIdsForIceberg` does. Records the new
-/// `delta.columnMapping.maxColumnId` in `configuration` when ids are assigned or when the
-/// configured value is lower than the largest id in `schema`, as Java's
-/// `ColumnMapping.assignColumnIdAndPhysicalName` does. Returns `schema` itself when every slot
-/// already has an id.
-fn assign_iceberg_compat_nested_ids(
-    schema: &SchemaRef,
-    configuration: &mut HashMap<String, String>,
-) -> KernelResult<SchemaRef> {
-    let configured_max_id =
-        TableProperties::from(configuration.iter()).column_mapping_max_column_id;
-    let mut max_id = configured_max_id
-        .unwrap_or(0)
-        .max(find_max_column_id_in_schema(schema).unwrap_or(0));
-    let with_nested_ids = assign_nested_cm_ids(schema, &mut max_id)?;
-    if configured_max_id != Some(max_id) {
-        configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
-    }
-    if &with_nested_ids == schema.as_ref() {
-        return Ok(schema.clone());
-    }
-    Ok(Arc::new(with_nested_ids))
-}
-
 /// Adds `new_reader_features` and `new_writer_features` to the protocol of `table_config`,
 /// retaining every feature the protocol already supports, including features implied by legacy
 /// versions.
 ///
-/// The result always uses writer version 7. The reader version stays legacy (1 or 2) unless a
-/// reader-writer feature is added, which moves it to version 3 with explicit reader features.
+/// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless a
+/// reader-writer feature is added, which moves it to version 3 with explicit reader features; a
+/// reader version 3 protocol keeps its explicit reader features.
 fn upgrade_protocol(
     table_config: &TableConfiguration,
     new_reader_features: Vec<TableFeature>,
@@ -441,8 +306,21 @@ fn upgrade_protocol(
     let reader_features = (protocol.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
         || !new_reader_features.is_empty())
     .then(|| {
-        let mut features = extract_enabled_reader_features(protocol);
+        // A legacy reader version implies reader features that need a matching writer version,
+        // such as `columnMapping` on reader 2 with writer 2, so keep only supported ones. On reader
+        // version 3 the filter keeps every listed feature.
+        let mut features: Vec<_> = extract_enabled_reader_features(protocol)
+            .into_iter()
+            .filter(|feature| table_config.is_feature_supported(feature))
+            .collect();
         features.extend(new_reader_features);
+        // Every reader-writer feature must also be a reader feature. This also repairs the
+        // delta-spark shape with `columnMapping` listed only in `writerFeatures` (#3110).
+        for feature in &writer_features {
+            if feature.feature_type() == FeatureType::ReaderWriter && !features.contains(feature) {
+                features.push(feature.clone());
+            }
+        }
         features
     });
     let min_reader_version = if reader_features.is_some() {
@@ -460,6 +338,7 @@ fn upgrade_protocol(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -469,13 +348,15 @@ mod tests {
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::object_store::memory::InMemory;
-    use crate::schema::{ArrayType, DataType, MapType, StructField, schema_ref};
+    use crate::schema::{ArrayType, DataType, MapType, StructField, StructType, schema_ref};
     use crate::table_properties::{
-        COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS, ENABLE_IN_COMMIT_TIMESTAMPS,
-        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
+        COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS,
+        ENABLE_IN_COMMIT_TIMESTAMPS, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
+    use crate::transforms::{SchemaTransform, transform_output_type};
     use crate::unit_test_utils::{load_test_table, test_schema_flat};
 
     fn create_test_table(schema: SchemaRef, properties: &[(&str, &str)]) -> TableConfiguration {
@@ -495,7 +376,7 @@ mod tests {
         read_config: &TableConfiguration,
         field: StructField,
     ) -> Result<PreparedUpdateTableMetadata> {
-        let (metadata, _) =
+        let metadata =
             evolve_metadata(read_config, vec![SchemaOperation::add_column(None, field)])?;
         prepare_update_table_metadata(read_config, metadata, true)
     }
@@ -565,6 +446,158 @@ mod tests {
             added,
             "cdf-column-mapping-name-mode",
         );
+    }
+
+    #[rstest]
+    #[case::writer_only_feature_keeps_legacy_reader(
+        1,
+        collated_string_field(),
+        TableFeature::Collations,
+        1,
+        None
+    )]
+    #[case::reader_writer_feature_on_reader_2_writer_2(
+        2,
+        StructField::nullable("added", DataType::TIMESTAMP_NTZ),
+        TableFeature::TimestampWithoutTimezone,
+        TABLE_FEATURES_MIN_READER_VERSION,
+        Some(vec![TableFeature::TimestampWithoutTimezone])
+    )]
+    fn schema_change_on_legacy_writer_2_protocol_upgrades_to_writer_7(
+        #[case] reader_version: i32,
+        #[case] added: StructField,
+        #[case] expected_added: TableFeature,
+        #[case] expected_reader_version: i32,
+        #[case] expected_reader_features: Option<Vec<TableFeature>>,
+    ) {
+        let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
+        let read_config = with_protocol(
+            snapshot.table_configuration(),
+            Protocol::try_new_legacy(reader_version, 2).unwrap(),
+        );
+
+        let prepared = add_column(&read_config, added).unwrap();
+
+        assert!(prepared.should_emit_protocol);
+        let protocol = prepared.table_config.protocol();
+        assert_eq!(protocol.min_reader_version(), expected_reader_version);
+        assert_eq!(
+            protocol.min_writer_version(),
+            TABLE_FEATURES_MIN_WRITER_VERSION
+        );
+        assert_eq!(
+            protocol.reader_features(),
+            expected_reader_features.as_deref()
+        );
+        let writer_features = protocol.writer_features().unwrap();
+        assert!(writer_features.contains(&expected_added), "{expected_added} not added");
+        assert!(
+            expected_added
+                .alternate_form()
+                .is_none_or(|other| !writer_features.contains(&other))
+        );
+        for retained in [TableFeature::AppendOnly, TableFeature::Invariants] {
+            assert!(writer_features.contains(&retained), "{retained} was dropped");
+        }
+        assert!(!writer_features.contains(&TableFeature::ColumnMapping));
+    }
+
+    /// Runs under default features, unlike the add-column test on the same reader-2/writer-5
+    /// table, which needs `check-constraints-in-dev` to write.
+    #[test]
+    fn upgrade_protocol_keeps_supported_implied_legacy_reader_features() {
+        let (_engine, snapshot, _tempdir) =
+            load_test_table("cdf-column-mapping-name-mode").unwrap();
+        let read_config = snapshot.table_configuration();
+        assert_eq!(read_config.protocol().min_reader_version(), 2);
+        assert!(read_config.is_feature_supported(&TableFeature::ColumnMapping));
+        let ntz = TableFeature::TimestampWithoutTimezone;
+
+        let protocol = upgrade_protocol(read_config, vec![ntz.clone()], vec![ntz.clone()]).unwrap();
+
+        let mut reader_features = protocol.reader_features().unwrap().to_vec();
+        reader_features.sort_by_key(|feature| feature.to_string());
+        assert_eq!(reader_features, [TableFeature::ColumnMapping, ntz]);
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::ColumnMapping)
+        );
+    }
+
+    #[test]
+    fn collated_column_on_preview_collations_table_keeps_protocol() {
+        let created = create_test_table(test_schema_flat(), &[]);
+        let protocol = created.protocol();
+        let mut writer_features = protocol.writer_features().unwrap().to_vec();
+        writer_features.extend([TableFeature::CollationsPreview, TableFeature::DomainMetadata]);
+        let read_config = with_protocol(
+            &created,
+            Protocol::try_new_modern(protocol.reader_features().unwrap().to_vec(), writer_features)
+                .unwrap(),
+        );
+
+        let prepared = add_column(&read_config, collated_string_field()).unwrap();
+
+        assert!(!prepared.should_emit_protocol);
+        assert!(
+            !prepared
+                .table_config
+                .protocol()
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::Collations)
+        );
+    }
+
+    #[test]
+    fn protocol_upgrade_lists_writer_only_column_mapping_as_reader_feature() {
+        let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
+        let loaded = snapshot.table_configuration();
+        let read_config = TableConfiguration::try_new(
+            loaded.metadata().clone(),
+            Protocol::try_new_modern(
+                Vec::<TableFeature>::new(),
+                [TableFeature::AppendOnly, TableFeature::ColumnMapping],
+            )
+            .unwrap(),
+            loaded.table_root().clone(),
+            loaded.version(),
+        )
+        .unwrap();
+
+        let prepared = add_column(
+            &read_config,
+            StructField::nullable("added", DataType::TIMESTAMP_NTZ),
+        )
+        .unwrap();
+
+        let mut reader_features = prepared
+            .table_config
+            .protocol()
+            .reader_features()
+            .unwrap()
+            .to_vec();
+        reader_features.sort_by_key(|feature| feature.to_string());
+        assert_eq!(
+            reader_features,
+            [
+                TableFeature::ColumnMapping,
+                TableFeature::TimestampWithoutTimezone
+            ]
+        );
+    }
+
+    fn with_protocol(config: &TableConfiguration, protocol: Protocol) -> TableConfiguration {
+        TableConfiguration::try_new_from(config, None, Some(protocol), config.version()).unwrap()
+    }
+
+    fn collated_string_field() -> StructField {
+        StructField::nullable("added", DataType::STRING).with_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(serde_json::json!({ "added": "test.ASCII_CI" })),
+        )])
     }
 
     fn assert_schema_change_derives_type_feature_and_retains_existing_features(
@@ -937,33 +970,41 @@ mod tests {
         read_config
     }
 
+    type PrepareUpdate = fn(&TableConfiguration) -> Result<PreparedUpdateTableMetadata>;
+
     #[rstest]
-    #[case::property_added("property_added")]
-    #[case::property_removed("property_removed")]
-    #[case::string_column_added("string_column_added")]
-    #[case::file_column_added("file_column_added")]
-    fn update_on_stable_file_type_table_keeps_protocol(#[case] update: &str) {
+    #[case::property_added(|c: &TableConfiguration| {
+        prepare_update_table_metadata(c, with_configuration(c, &[("app.key", Some("value"))]), false)
+    })]
+    #[case::property_removed(|c: &TableConfiguration| {
+        prepare_update_table_metadata(c, with_configuration(c, &[("app.owner", None)]), false)
+    })]
+    #[case::string_column_added(|c: &TableConfiguration| {
+        add_column(c, StructField::nullable("added", DataType::STRING))
+    })]
+    #[case::file_column_added(|c: &TableConfiguration| {
+        add_column(c, StructField::nullable("added", DataType::file_type()))
+    })]
+    fn update_on_stable_file_type_table_keeps_protocol(#[case] update: PrepareUpdate) {
         let read_config = stable_file_type_table();
-        let prepared = match update {
-            "property_added" => {
-                let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-                prepare_update_table_metadata(&read_config, requested, false)
-            }
-            "property_removed" => {
-                let requested = with_configuration(&read_config, &[("app.owner", None)]);
-                prepare_update_table_metadata(&read_config, requested, false)
-            }
-            "string_column_added" => add_column(
-                &read_config,
-                StructField::nullable("added", DataType::STRING),
-            ),
-            "file_column_added" => add_column(
-                &read_config,
-                StructField::nullable("added", DataType::file_type()),
-            ),
-            other => panic!("unexpected update {other}"),
-        }
+        let prepared = update(&read_config).unwrap();
+        assert!(!prepared.should_emit_protocol);
+        assert_eq!(prepared.table_config.protocol(), read_config.protocol());
+    }
+
+    #[test]
+    fn variant_column_on_preview_variant_table_keeps_protocol() {
+        let (_engine, snapshot, _tempdir) = load_test_table("unshredded-variant").unwrap();
+        let read_config = snapshot.table_configuration().clone();
+        assert!(read_config.is_feature_supported(&TableFeature::VariantTypePreview));
+        assert!(!read_config.is_feature_supported(&TableFeature::VariantType));
+
+        let prepared = add_column(
+            &read_config,
+            StructField::nullable("added", DataType::unshredded_variant()),
+        )
         .unwrap();
+
         assert!(!prepared.should_emit_protocol);
         assert_eq!(prepared.table_config.protocol(), read_config.protocol());
     }
@@ -1001,30 +1042,38 @@ mod tests {
     }
 
     #[rstest]
-    #[case::iceberg_with_one_compat_version(&[("iceberg", ""), (ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
-    #[case::hudi(&[("hudi", "")], None)]
-    #[case::empty(&[("", "")], None)]
+    #[case::iceberg_with_one_compat_version("iceberg", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
+    #[case::hudi("hudi", &[], None)]
+    #[case::empty("", &[], None)]
+    #[case::trailing_comma("iceberg,", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
+    #[case::whitespace_around_formats(" iceberg , hudi ", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
+    #[case::empty_interior_format(
+        "iceberg,,hudi",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
+        Some("Each value must be in the set")
+    )]
     #[case::unknown_format(
-        &[("iceberg,delta", ""), (ENABLE_ICEBERG_COMPAT_V2, "true")],
+        "iceberg,delta",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
         Some("Each value must be in the set: [\"hudi\", \"iceberg\"]")
     )]
     #[case::both_compat_versions(
-        &[("iceberg", ""), (ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
+        "iceberg",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
         Some("'delta.enableIcebergCompatV2' and 'delta.enableIcebergCompatV3' cannot be enabled at \
               the same time")
     )]
     #[case::both_compat_versions_without_iceberg(
-        &[("hudi", ""), (ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
+        "hudi",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
         Some("cannot be enabled at the same time")
     )]
     fn validate_universal_format_checks_formats_and_compat_versions(
-        #[case] entries: &[(&str, &str)],
+        #[case] formats: &str,
+        #[case] properties: &[(&str, &str)],
         #[case] expected_error: Option<&str>,
     ) {
-        // The first entry is the `delta.universalFormat.enabledFormats` value; the rest are
-        // properties.
-        let (formats, _) = entries[0];
-        let mut configuration: HashMap<String, String> = entries[1..]
+        let mut configuration: HashMap<String, String> = properties
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
@@ -1108,31 +1157,6 @@ mod tests {
                 .is_feature_supported(&TableFeature::AllowColumnDefaults)
         );
         assert!(!prepared.should_emit_protocol);
-    }
-
-    #[test]
-    fn iceberg_compat_v2_with_deletion_vectors_only_in_read_protocol_is_rejected() {
-        let final_config = iceberg_compat_v2_table();
-        let protocol = final_config.protocol();
-        let mut reader_features = protocol.reader_features().unwrap().to_vec();
-        reader_features.push(TableFeature::DeletionVectors);
-        let mut writer_features = protocol.writer_features().unwrap().to_vec();
-        writer_features.push(TableFeature::DeletionVectors);
-        let read_config = TableConfiguration::try_new(
-            final_config.metadata().clone(),
-            Protocol::try_new_modern(reader_features, writer_features).unwrap(),
-            final_config.table_root().clone(),
-            final_config.version(),
-        )
-        .unwrap();
-        assert!(!final_config.is_feature_supported(&TableFeature::DeletionVectors));
-        let result =
-            validate_iceberg_compat_v2_without_deletion_vectors(&read_config, &final_config)
-                .map_err(crate::Error::from);
-        assert_error_contains(
-            result,
-            "Table features [deletionVectors] are incompatible with icebergCompatV2",
-        );
     }
 
     #[test]

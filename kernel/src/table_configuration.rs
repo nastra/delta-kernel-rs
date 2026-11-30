@@ -1340,6 +1340,15 @@ impl TableConfiguration {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if the protocol supports `feature` or the other form of a feature that has
+    /// both a preview and a stable name (see [`TableFeature::alternate_form`]).
+    pub(crate) fn is_feature_supported_in_any_form(&self, feature: &TableFeature) -> bool {
+        self.is_feature_supported(feature)
+            || feature
+                .alternate_form()
+                .is_some_and(|other| self.is_feature_supported(&other))
+    }
+
     /// Helper method to check if a feature is supported.
     /// This checks protocol versions and feature lists but does NOT check enablement properties.
     #[internal_api]
