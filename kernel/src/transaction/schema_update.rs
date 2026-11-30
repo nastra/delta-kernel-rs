@@ -50,6 +50,14 @@ pub(crate) fn evolve_metadata_to_schema(
             "Updating the table schema requires column mapping to be enabled on the table"
         )
     );
+    // CHECK constraints name columns in SQL by logical name, so a rename or drop could leave a
+    // constraint on a missing column, or bind it to a re-added column of the same name.
+    require!(
+        !table_config.has_check_constraints(),
+        KernelError::unsupported(
+            "Updating the table schema is not supported on tables with CHECK constraints"
+        )
+    );
     let current_schema = table_config.logical_schema();
     let configured_max_column_id = table_config
         .table_properties()

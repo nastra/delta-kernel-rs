@@ -9,6 +9,8 @@ use delta_kernel::arrow::json::ReaderBuilder;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+#[cfg(feature = "check-constraints-in-dev")]
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
     StructType, schema_ref,
@@ -20,9 +22,15 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelError, SnapshotRef};
 use rstest::rstest;
+#[cfg(feature = "check-constraints-in-dev")]
+use serde_json::json;
+#[cfg(feature = "check-constraints-in-dev")]
+use test_utils::add_commit;
 use test_utils::{
     assert_result_error_with_message, read_scan, test_table_setup, write_batch_to_table,
 };
+#[cfg(feature = "check-constraints-in-dev")]
+use url::Url;
 
 fn flat_schema() -> SchemaRef {
     schema_ref! {
@@ -1265,5 +1273,90 @@ async fn property_update_without_updated_schema_keeps_the_schema() -> delta_kern
     assert_eq!(committed.version(), snapshot.version() + 1);
     assert_eq!(committed.schema(), snapshot.schema());
     assert_eq!(max_column_id(&committed), max_column_id(&snapshot));
+    Ok(())
+}
+
+/// Writes version 0 of a column-mapping table by hand, with fields `a` (ID 1) and `b` (ID 2) and
+/// `configuration` in addition to `delta.columnMapping.mode = name`. This reaches table states
+/// that `create_table` does not produce.
+#[cfg(feature = "check-constraints-in-dev")]
+async fn write_column_mapping_table(
+    table_path: &str,
+    writer_features: &[&str],
+    configuration: &[(&str, &str)],
+) -> delta_kernel::Result<Url> {
+    let table_url = Url::from_directory_path(table_path).unwrap();
+    let column = |name: &str, id: i64| {
+        json!({
+            "name": name,
+            "type": "long",
+            "nullable": true,
+            "metadata": {
+                "delta.columnMapping.id": id,
+                "delta.columnMapping.physicalName": format!("col-{name}"),
+            },
+        })
+    };
+    let schema = json!({"type": "struct", "fields": [column("a", 1), column("b", 2)]});
+    let mut config = serde_json::Map::new();
+    config.insert("delta.columnMapping.mode".into(), json!("name"));
+    for (key, value) in configuration {
+        config.insert((*key).into(), json!(value));
+    }
+    let writer_features: Vec<&str> = ["columnMapping"]
+        .into_iter()
+        .chain(writer_features.iter().copied())
+        .collect();
+    let protocol = json!({"protocol": {
+        "minReaderVersion": 3,
+        "minWriterVersion": 7,
+        "readerFeatures": ["columnMapping"],
+        "writerFeatures": writer_features,
+    }});
+    let metadata = json!({"metaData": {
+        "id": "test-id",
+        "format": {"provider": "parquet", "options": {}},
+        "schemaString": schema.to_string(),
+        "partitionColumns": [],
+        "configuration": config,
+        "createdTime": 1_700_000_000_000_i64,
+    }});
+    add_commit(
+        table_url.as_str(),
+        &LocalFileSystem::new(),
+        0,
+        format!("{protocol}\n{metadata}\n"),
+    )
+    .await?;
+    Ok(table_url)
+}
+
+#[cfg(feature = "check-constraints-in-dev")]
+#[rstest]
+#[case::drop(|s: &StructType| vec![field(s, "b")])]
+#[case::rename(|s: &StructType| vec![field(s, "a").with_name("c"), field(s, "b")])]
+#[case::unrelated_add(|s: &StructType| appended(s, StructField::nullable("c", DataType::LONG)))]
+#[tokio::test]
+async fn updated_schema_is_rejected_on_tables_with_check_constraints(
+    #[case] edit: SchemaEdit,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let table_url = write_column_mapping_table(
+        &table_path,
+        &["checkConstraints"],
+        &[
+            ("delta.columnMapping.maxColumnId", "2"),
+            ("delta.constraints.positive", "a > 0"),
+        ],
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let updated = with_fields(edit(&snapshot.schema()));
+    assert_update_rejected(
+        &snapshot,
+        engine.as_ref(),
+        updated,
+        "Updating the table schema is not supported on tables with CHECK constraints",
+    );
     Ok(())
 }
