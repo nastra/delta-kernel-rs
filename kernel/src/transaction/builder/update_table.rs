@@ -334,9 +334,26 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// [Schema changes](UpdateTableTransactionBuilder#schema-changes).
     /// The schema can be combined with property changes in the same transaction.
     ///
+    /// When the table supports the `typeWidening` (or `typeWidening-preview`) feature and
+    /// `delta.enableTypeWidening` is `true`, the type of a field, array element, or map key or
+    /// value may also change to a wider type the Delta protocol supports, such as `integer` to
+    /// `long`. Kernel appends each change to the field's `delta.typeChanges` metadata, keeping the
+    /// existing history when the supplied field omits it. Tables that support `icebergCompatV1` or
+    /// `icebergCompatV2` without enabling it allow only the widenings Iceberg V2 supports. A
+    /// partition column can only take integer and floating-point widenings, decimal precision
+    /// increases, and integer to decimal widenings with scale 0, because Kernel parses its existing
+    /// partition values as the new type.
+    ///
+    /// Kernel cannot enable type widening on an existing table:
+    /// [`with_table_properties_added`](Self::with_table_properties_added) rejects
+    /// `delta.enableTypeWidening` as a feature-enabling property, including in the same
+    /// transaction as the schema update. Set it at
+    /// [`create_table`](crate::transaction::create_table::create_table) or with another engine.
+    ///
     /// The table must use column mapping. [`build`](Self::build) rejects any other change,
     /// including:
-    /// - type changes, nullability tightening, and moves to a different parent;
+    /// - type changes other than a supported widening, changes to `delta.typeChanges`, nullability
+    ///   tightening, and moves to a different parent;
     /// - new fields that are non-nullable at any depth, or that carry a default value, generation
     ///   or identity metadata, or Kernel-managed metadata;
     /// - changes to protocol-defined field metadata, such as generation expressions or defaults;

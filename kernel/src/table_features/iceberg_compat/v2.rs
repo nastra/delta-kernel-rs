@@ -249,7 +249,7 @@ mod tests {
     )]
     #[case::json_object(
         MetadataValue::Other(json!({"fromType": "integer", "toType": "long"})),
-        "invalid",
+        "non-array",
     )]
     #[case::missing_to_type(
         MetadataValue::Other(json!([{"fromType": "integer"}])),
