@@ -55,7 +55,7 @@ pub(crate) enum FieldChangeType {
     NullabilityTightened,
     /// Field data type was changed
     TypeChanged,
-    /// Field metadata was changed (excluding column mapping metadata)
+    /// Field metadata was changed, excluding column-mapping and Parquet field-id metadata
     MetadataChanged,
     /// The container nullability was loosened
     ContainerNullabilityLoosened,

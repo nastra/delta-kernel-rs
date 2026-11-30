@@ -263,8 +263,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Adds schema changes to validate and apply during [`build`](Self::build).
     ///
     /// Appends `changes` in call order and returns the updated builder. Each change observes the
-    /// result of prior changes. Empty input is rejected immediately. [`build`](Self::build)
-    /// rejects these changes when [`with_updated_schema`](Self::with_updated_schema) is also set.
+    /// result of prior changes. Empty input is rejected immediately.
     ///
     /// # Errors
     ///
@@ -343,16 +342,13 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// The schema can be combined with property changes in the same transaction.
     ///
     /// The table must use column mapping and have a valid `delta.columnMapping.maxColumnId`, even
-    /// if no field is added. [`build`](Self::build) rejects any other change, including:
-    /// - type changes, nullability tightening, and moves to a different parent;
-    /// - new fields that are non-nullable at any depth, or that carry a default value, generation
-    ///   or identity metadata, or Kernel-managed metadata;
-    /// - changes to protocol-defined field metadata, such as generation expressions or defaults;
-    /// - dropping or renaming a partition column or a `delta.dataSkippingStatsColumns` column,
-    ///   dropping a clustering column, or renaming a collated field;
-    /// - a schema that keeps no field besides the partition columns;
-    /// - adding or renaming a top-level field to a configured materialized row-tracking column
-    ///   name.
+    /// if no field is added. [`build`](Self::build) rejects any other change, such as type changes,
+    /// nullability tightening, moves to a different parent, new fields that are non-nullable at
+    /// any depth or carry a default or Kernel-managed metadata, changes to protocol-defined field
+    /// metadata such as identity, invariants, or type-change history, dropping or renaming a
+    /// partition or `delta.dataSkippingStatsColumns` column, dropping a clustering column,
+    /// renaming a collated field, keeping only partition columns, or naming a top-level field
+    /// after a configured materialized row-tracking column.
     ///
     /// It also rejects tables with CHECK constraints, and the table guards listed on
     /// [`build`](Self::build) apply. It cannot be combined with
@@ -647,8 +643,8 @@ fn conflicting_schema_changes() -> KernelError {
     )
 }
 
-/// Rejects schema changes on tables whose Iceberg field IDs, column defaults, or generation
-/// expressions Kernel cannot maintain across a schema change.
+/// Rejects schema changes on tables with IcebergCompat, column defaults, or generation
+/// expressions, whose field IDs or field references a schema change would leave stale.
 fn ensure_schema_changes_supported(table_config: &TableConfiguration) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()

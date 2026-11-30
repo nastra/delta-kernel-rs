@@ -1,10 +1,5 @@
 //! Validates a complete replacement schema for an existing table and derives the metadata that
-//! commits it.
-//!
-//! Fields are identified by column-mapping ID, so the supplied schema must carry the IDs and
-//! physical names of the fields it keeps (as returned by
-//! [`Snapshot::schema`](crate::Snapshot::schema)). Fields without column-mapping metadata are new
-//! and receive fresh identities; Kernel never accepts a caller-chosen identity for a new field.
+//! commits it. See `UpdateTableTransactionBuilder::with_updated_schema` for the caller contract.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

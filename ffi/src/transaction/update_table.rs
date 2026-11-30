@@ -366,8 +366,7 @@ pub unsafe extern "C" fn update_table_txn_builder_set_nullable(
 /// Fields are identified by column mapping: keep each retained field's `delta.columnMapping.id`
 /// and `delta.columnMapping.physicalName` from the snapshot schema. A field without them is new,
 /// so a retained field that loses both is dropped and re-added, orphaning its existing data. See
-/// `UpdateTableTransactionBuilder::with_updated_schema` for the supported changes. Build rejects
-/// combining this with add-column or set-nullable changes.
+/// `UpdateTableTransactionBuilder::with_updated_schema` for the supported changes.
 ///
 /// # Safety
 ///
