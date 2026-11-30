@@ -300,6 +300,44 @@ pub enum ColumnMetadataKey {
     TypeChanges,
 }
 
+/// How a schema change treats a field-metadata key on fields it keeps or adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldMetadataKeyKind {
+    /// The column-mapping ID and physical name that identify a field.
+    Identity,
+    /// IDs derived from the field's identity: Parquet field IDs and nested column-mapping IDs.
+    /// A retained field always keeps its current values, and a new field must not carry them.
+    DerivedId,
+    /// State Kernel records for an existing field: type-change history and the internal-column
+    /// marker. A new field must not carry it, and an existing field cannot change it.
+    KernelState,
+    /// Other metadata that the protocol or Kernel interprets. An existing field cannot change it.
+    Protocol,
+    /// Metadata that only the user interprets, such as comments.
+    User,
+}
+
+impl FieldMetadataKeyKind {
+    /// Classifies the field-metadata key `key`.
+    pub(crate) fn of(key: &str) -> Self {
+        if key.starts_with("parquet.field.") {
+            return Self::DerivedId;
+        }
+        match key.parse::<ColumnMetadataKey>() {
+            Ok(
+                ColumnMetadataKey::ColumnMappingId | ColumnMetadataKey::ColumnMappingPhysicalName,
+            ) => Self::Identity,
+            Ok(ColumnMetadataKey::ColumnMappingNestedIds) => Self::DerivedId,
+            Ok(ColumnMetadataKey::TypeChanges | ColumnMetadataKey::InternalColumn) => {
+                Self::KernelState
+            }
+            Ok(_) => Self::Protocol,
+            Err(_) if key.starts_with("delta.") => Self::Protocol,
+            Err(_) => Self::User,
+        }
+    }
+}
+
 /// Enumeration of metadata columns recognized by Delta Kernel.
 ///
 /// Metadata columns provide additional information about rows in a Delta table.
@@ -3201,6 +3239,22 @@ mod tests {
         assert_result_error_with_message, column_mapping_physical_name_dedup_fixtures as fixtures,
         test_deep_nested_schema_missing_leaf_cm,
     };
+
+    #[rstest]
+    #[case::column_mapping_id("delta.columnMapping.id", FieldMetadataKeyKind::Identity)]
+    #[case::physical_name("delta.columnMapping.physicalName", FieldMetadataKeyKind::Identity)]
+    #[case::nested_ids("delta.columnMapping.nested.ids", FieldMetadataKeyKind::DerivedId)]
+    #[case::parquet_field_id("parquet.field.id", FieldMetadataKeyKind::DerivedId)]
+    #[case::parquet_nested_ids("parquet.field.nested.ids", FieldMetadataKeyKind::DerivedId)]
+    #[case::type_changes("delta.typeChanges", FieldMetadataKeyKind::KernelState)]
+    #[case::internal_column("delta.isInternalColumn", FieldMetadataKeyKind::KernelState)]
+    #[case::default("CURRENT_DEFAULT", FieldMetadataKeyKind::Protocol)]
+    #[case::collations("__COLLATIONS", FieldMetadataKeyKind::Protocol)]
+    #[case::unknown_delta_key("delta.futureKey", FieldMetadataKeyKind::Protocol)]
+    #[case::comment("comment", FieldMetadataKeyKind::User)]
+    fn field_metadata_keys_are_classified(#[case] key: &str, #[case] kind: FieldMetadataKeyKind) {
+        assert_eq!(FieldMetadataKeyKind::of(key), kind);
+    }
 
     #[test]
     fn subset_shares_fields_and_preserves_serialization() {

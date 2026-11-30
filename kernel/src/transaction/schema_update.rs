@@ -13,7 +13,9 @@ use crate::actions::Metadata;
 use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
+use crate::schema::{
+    ArrayType, ColumnMetadataKey, DataType, FieldMetadataKeyKind, MapType, StructField, StructType,
+};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnIdAllocator, ColumnMappingMode, TableFeature};
 use crate::transaction::schema_evolution::{
@@ -195,12 +197,6 @@ fn assign_identities_in_type(
     })
 }
 
-/// Returns `true` for field metadata that Kernel maintains for existing fields: the Parquet field
-/// ids and the IcebergCompat nested column-mapping ids.
-fn is_kernel_maintained_id_key(key: &str) -> bool {
-    key.starts_with("parquet.field.") || key == ColumnMetadataKey::ColumnMappingNestedIds.as_ref()
-}
-
 /// Copies the Kernel-maintained metadata of `current` onto its retained copy `field`.
 fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructField) {
     let type_changes = ColumnMetadataKey::TypeChanges.as_ref();
@@ -210,14 +206,14 @@ fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructFiel
             .entry(type_changes.into())
             .or_insert_with(|| history.clone());
     }
-    field
-        .metadata
-        .retain(|key, _| !is_kernel_maintained_id_key(key.as_str()));
+    let is_derived_id =
+        |key: &str| FieldMetadataKeyKind::of(key) == FieldMetadataKeyKind::DerivedId;
+    field.metadata.retain(|key, _| !is_derived_id(key.as_str()));
     field.metadata.extend(
         current
             .metadata
             .iter()
-            .filter(|(key, _)| is_kernel_maintained_id_key(key.as_str()))
+            .filter(|(key, _)| is_derived_id(key.as_str()))
             .map(|(key, value)| (key.clone(), value.clone())),
     );
 }
@@ -231,19 +227,15 @@ fn validate_added_field(field: &StructField, path: &ColumnName) -> KernelResult<
                 .is_none(),
             KernelError::schema(format!("Cannot add field {name} with a default value"))
         );
-        // Kernel maintains these for existing fields; a new field has no history or file ids.
-        let managed_key = [
-            ColumnMetadataKey::TypeChanges,
-            ColumnMetadataKey::ParquetFieldId,
-            ColumnMetadataKey::ParquetFieldNestedIds,
-            ColumnMetadataKey::InternalColumn,
-        ]
-        .into_iter()
-        .find(|key| nested.get_config_value(key).is_some());
+        let managed_key = nested.metadata.keys().find(|key| {
+            matches!(
+                FieldMetadataKeyKind::of(key.as_str()),
+                FieldMetadataKeyKind::DerivedId | FieldMetadataKeyKind::KernelState
+            )
+        });
         if let Some(key) = managed_key {
             return Err(KernelError::schema(format!(
-                "Cannot add field {name} with Kernel-managed metadata '{}'",
-                key.as_ref()
+                "Cannot add field {name} with Kernel-managed metadata '{key}'"
             )));
         }
         Ok(())
@@ -305,7 +297,12 @@ fn validate_metadata_change(update: &FieldUpdate) -> KernelResult<()> {
         .keys()
         .chain(after.keys())
         .filter(|key| before.get(*key) != after.get(*key))
-        .find(|key| is_protocol_metadata_key(key.as_str()));
+        .find(|key| {
+            matches!(
+                FieldMetadataKeyKind::of(key.as_str()),
+                FieldMetadataKeyKind::KernelState | FieldMetadataKeyKind::Protocol
+            )
+        });
     match changed_key {
         Some(key) => Err(KernelError::schema(format!(
             "Cannot change metadata '{key}' of existing field '{}'",
@@ -313,10 +310,6 @@ fn validate_metadata_change(update: &FieldUpdate) -> KernelResult<()> {
         ))),
         None => Ok(()),
     }
-}
-
-fn is_protocol_metadata_key(key: &str) -> bool {
-    key.starts_with("delta.") || key.parse::<ColumnMetadataKey>().is_ok()
 }
 
 /// Rejects dropping or renaming a partition column, including a rename that only changes case.
