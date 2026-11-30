@@ -341,16 +341,14 @@ mod tests {
         #[case] derived: TableFeature,
     ) {
         let created = create_test_table(test_schema_flat(), &[]);
-        let mut reader_features = created.protocol().reader_features().unwrap().to_vec();
-        let mut writer_features = created.protocol().writer_features().unwrap().to_vec();
-        add_feature_to_lists(
-            derived.alternate_form().unwrap(),
-            &mut reader_features,
-            &mut writer_features,
-        );
-        ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
-        let protocol = Protocol::try_new_modern(reader_features, writer_features).unwrap();
-        let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
+        let read_config = with_protocol_features(&created, |reader_features, writer_features| {
+            add_feature_to_lists(
+                derived.alternate_form().unwrap(),
+                reader_features,
+                writer_features,
+            );
+            ensure_domain_metadata_dependency(reader_features, writer_features);
+        });
         assert!(!read_config.is_feature_supported(&derived));
 
         let prepared = add_column(&read_config, added).unwrap();
@@ -390,6 +388,27 @@ mod tests {
                 TableFeature::TimestampWithoutTimezone
             ]
         );
+    }
+
+    /// Returns `config` with its protocol's reader and writer feature lists edited by `edit`.
+    fn with_protocol_features(
+        config: &TableConfiguration,
+        edit: impl FnOnce(&mut Vec<TableFeature>, &mut Vec<TableFeature>),
+    ) -> TableConfiguration {
+        let protocol = config.protocol();
+        let mut reader_features = protocol.reader_features().unwrap().to_vec();
+        let mut writer_features = protocol.writer_features().unwrap().to_vec();
+        edit(&mut reader_features, &mut writer_features);
+        let protocol = Protocol::try_new_modern(reader_features, writer_features).unwrap();
+        with_protocol_and_metadata(config, None, Some(protocol))
+    }
+
+    /// Prepares an update that only sets an unrelated property.
+    fn prepare_property_update(
+        read_config: &TableConfiguration,
+    ) -> Result<PreparedUpdateTableMetadata> {
+        let requested = metadata_with_changes(read_config, &[("app.key", Some("value"))]);
+        prepare_update_table_metadata(read_config, requested, false)
     }
 
     /// Returns `config` with its metadata and/or protocol replaced.
@@ -760,8 +779,7 @@ mod tests {
         );
         assert!(!read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
 
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_property_update(&read_config).unwrap();
 
         let config = &prepared.table_config;
         assert!(!prepared.should_emit_protocol);
@@ -811,8 +829,7 @@ mod tests {
         assert!(read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
         assert!(!read_config.is_feature_enabled(&TableFeature::IcebergCompatV2));
 
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_property_update(&read_config).unwrap();
 
         assert_eq!(nested_ids(&prepared.table_config, "arr"), None);
         assert_eq!(
@@ -841,9 +858,8 @@ mod tests {
         );
         assert!(!read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
 
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_property_update(&read_config),
             "to enable iceberg uniform format",
         );
     }
@@ -860,8 +876,7 @@ mod tests {
             .column_mapping_max_column_id
             .unwrap();
 
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_property_update(&read_config).unwrap();
 
         let config = &prepared.table_config;
         assert!(!prepared.should_emit_protocol);
@@ -893,8 +908,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(max_id, find_max_column_id_in_schema(&schema).unwrap());
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_property_update(&read_config).unwrap();
         assert_eq!(
             prepared.table_config.logical_schema(),
             read_config.logical_schema()
@@ -911,16 +925,12 @@ mod tests {
     #[test]
     fn iceberg_compat_v2_with_supported_deletion_vectors_is_rejected() {
         let created = iceberg_compat_v2_table();
-        let protocol = created.protocol();
-        let mut reader_features = protocol.reader_features().unwrap().to_vec();
-        reader_features.push(TableFeature::DeletionVectors);
-        let mut writer_features = protocol.writer_features().unwrap().to_vec();
-        writer_features.push(TableFeature::DeletionVectors);
-        let protocol = Protocol::try_new_modern(reader_features, writer_features).unwrap();
-        let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
+        let read_config = with_protocol_features(&created, |reader_features, writer_features| {
+            reader_features.push(TableFeature::DeletionVectors);
+            writer_features.push(TableFeature::DeletionVectors);
+        });
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_property_update(&read_config),
             "Table features [deletionVectors] are incompatible with icebergCompatV2",
         );
     }
@@ -954,22 +964,17 @@ mod tests {
             StructField::nullable("f", DataType::file_type()),
         ]));
         let created = create_test_table(schema, &[("app.owner", "kernel")]);
-        let to_stable = |features: &[TableFeature]| -> Vec<TableFeature> {
-            features
-                .iter()
-                .map(|feature| match feature {
-                    TableFeature::FileTypePreview => TableFeature::FileType,
-                    other => other.clone(),
-                })
-                .collect()
+        let to_stable = |features: &mut Vec<TableFeature>| {
+            for feature in features.iter_mut() {
+                if *feature == TableFeature::FileTypePreview {
+                    *feature = TableFeature::FileType;
+                }
+            }
         };
-        let protocol = created.protocol();
-        let protocol = Protocol::try_new_modern(
-            to_stable(protocol.reader_features().unwrap()),
-            to_stable(protocol.writer_features().unwrap()),
-        )
-        .unwrap();
-        let read_config = with_protocol_and_metadata(&created, None, Some(protocol));
+        let read_config = with_protocol_features(&created, |reader_features, writer_features| {
+            to_stable(reader_features);
+            to_stable(writer_features);
+        });
         assert!(read_config.is_feature_supported(&TableFeature::FileType));
         assert!(!read_config.is_feature_supported(&TableFeature::FileTypePreview));
         read_config
@@ -979,7 +984,7 @@ mod tests {
 
     #[rstest]
     #[case::property_added(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, metadata_with_changes(c, &[("app.key", Some("value"))]), false)
+        prepare_property_update(c)
     })]
     #[case::property_removed(|c: &TableConfiguration| {
         prepare_update_table_metadata(c, metadata_with_changes(c, &[("app.owner", None)]), false)
@@ -1006,8 +1011,7 @@ mod tests {
         let stale = metadata_with_changes(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, configured)]);
         let read_config = with_protocol_and_metadata(&created, Some(stale), None);
 
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_property_update(&read_config).unwrap();
 
         assert_eq!(
             prepared.table_config.logical_schema(),
@@ -1120,9 +1124,8 @@ mod tests {
             .with_schema(Arc::new(schema))
             .unwrap();
         let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
-        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_property_update(&read_config),
             "is reserved for internal use",
         );
     }
