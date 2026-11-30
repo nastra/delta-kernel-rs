@@ -145,6 +145,24 @@ fn appended(schema: &StructType, added: StructField) -> Vec<StructField> {
     schema.fields().cloned().chain([added]).collect()
 }
 
+/// Returns the fields of `schema` with the field `name` replaced by `f` applied to it.
+fn map_field(
+    schema: &StructType,
+    name: &str,
+    f: impl Fn(StructField) -> StructField,
+) -> Vec<StructField> {
+    schema
+        .fields()
+        .map(|field| {
+            if field.name() == name {
+                f(field.clone())
+            } else {
+                field.clone()
+            }
+        })
+        .collect()
+}
+
 fn with_fields(fields: impl IntoIterator<Item = StructField>) -> StructType {
     StructType::try_new(fields).unwrap()
 }
@@ -989,16 +1007,7 @@ fn with_address_fields(
         panic!("address is a struct");
     };
     address.data_type = with_fields(fields(address_type)).into();
-    schema
-        .fields()
-        .map(|f| {
-            if f.name() == "address" {
-                address.clone()
-            } else {
-                f.clone()
-            }
-        })
-        .collect()
+    map_field(schema, "address", |_| address.clone())
 }
 
 #[rstest]
@@ -1036,7 +1045,7 @@ fn with_address_fields(
 #[case::rename_nested_parent(
     nested_schema(),
     "address.city",
-    |s: &StructType| s.fields().map(|f| if f.name() == "address" { f.with_name("addr") } else { f.clone() }).collect(),
+    |s: &StructType| map_field(s, "address", |f| f.with_name("addr")),
     Some("address.city")
 )]
 #[case::rename_nested_leaf(
@@ -1095,16 +1104,10 @@ fn container_schema() -> SchemaRef {
 
 /// Returns the fields of `schema` with the type of field `name` replaced by `data_type`.
 fn retype(schema: &StructType, name: &str, data_type: DataType) -> Vec<StructField> {
-    schema
-        .fields()
-        .map(|f| match f.name() == name {
-            true => StructField {
-                data_type: data_type.clone(),
-                ..f.clone()
-            },
-            false => f.clone(),
-        })
-        .collect()
+    map_field(schema, name, |f| StructField {
+        data_type: data_type.clone(),
+        ..f
+    })
 }
 
 #[rstest]
@@ -1573,16 +1576,7 @@ fn with_container_fields(
         }
         (_, other) => panic!("unexpected {container:?} column type {other}"),
     };
-    schema
-        .fields()
-        .map(|f| {
-            if f.name() == column.name() {
-                column.clone()
-            } else {
-                f.clone()
-            }
-        })
-        .collect()
+    map_field(schema, container.column(), |_| column.clone())
 }
 
 #[rstest]
