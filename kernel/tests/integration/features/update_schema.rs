@@ -1514,21 +1514,45 @@ async fn updated_schema_widens_partition_columns_only_when_values_stay_readable(
     Ok(())
 }
 
+const ICEBERG_V2_ONLY: Option<&str> = Some("only allow type changes that Iceberg V2 supports");
+
+// The protocol restricts widening while icebergCompatV1 or V2 is supported; the V3 RFC only while
+// icebergCompatV3 is enabled, so a table that only supports V3 allows every widening.
 #[rstest]
-#[case::integer_to_long(DataType::LONG, None)]
-#[case::integer_to_double(
-    DataType::DOUBLE,
-    Some("only allow type changes that Iceberg V2 supports")
-)]
-#[case::integer_to_decimal(
+#[case::v2_integer_to_long("icebergCompatV2", "i", DataType::LONG, None)]
+#[case::v2_integer_to_double("icebergCompatV2", "i", DataType::DOUBLE, ICEBERG_V2_ONLY)]
+#[case::v2_integer_to_decimal(
+    "icebergCompatV2",
+    "i",
     DataType::decimal(12, 0).unwrap(),
-    Some("only allow type changes that Iceberg V2 supports")
+    ICEBERG_V2_ONLY
+)]
+#[case::v2_array_element_to_long(
+    "icebergCompatV2",
+    "scores",
+    ArrayType::new(DataType::LONG, true).into(),
+    None
+)]
+#[case::v2_array_element_to_double(
+    "icebergCompatV2",
+    "scores",
+    ArrayType::new(DataType::DOUBLE, true).into(),
+    ICEBERG_V2_ONLY
+)]
+#[case::v3_integer_to_double("icebergCompatV3", "i", DataType::DOUBLE, None)]
+#[case::v3_integer_to_decimal("icebergCompatV3", "i", DataType::decimal(12, 0).unwrap(), None)]
+#[case::v3_array_element_to_double(
+    "icebergCompatV3",
+    "scores",
+    ArrayType::new(DataType::DOUBLE, true).into(),
+    None
 )]
 #[tokio::test]
 async fn updated_schema_restricts_widening_while_iceberg_compat_is_supported(
+    #[case] compat: &str,
+    #[case] column: &str,
     #[case] to: DataType,
     #[case] expected_error: Option<&str>,
-    #[values("icebergCompatV2", "icebergCompatV3")] compat: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let signal = format!("delta.feature.{compat}");
@@ -1548,10 +1572,7 @@ async fn updated_schema_restricts_widening_while_iceberg_compat_is_supported(
         &properties,
         None,
     )?;
-    // The protocol restricts widening while icebergCompatV1 or V2 is supported; the V3 RFC only
-    // while icebergCompatV3 is enabled.
-    let expected_error = expected_error.filter(|_| compat != "icebergCompatV3");
-    let updated = with_fields(retype(&snapshot.schema(), "i", to));
+    let updated = with_fields(retype(&snapshot.schema(), column, to));
     let result = update_schema(&snapshot, engine.as_ref(), updated);
     match expected_error {
         Some(expected) => {
