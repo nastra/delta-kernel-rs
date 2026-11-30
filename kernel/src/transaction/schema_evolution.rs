@@ -14,7 +14,7 @@ use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructT
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnIdAllocator, ColumnMappingMode, TableFeature, schema_has_column_mapping_metadata,
-    strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
+    strip_stray_column_mapping_metadata,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, for_each_column_field_in, transform_output_type};
@@ -181,9 +181,7 @@ pub(crate) fn apply_schema_operations(
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
-                    Some(column_ids) => {
-                        try_assign_flat_column_mapping_info(&field, column_ids.max_id_mut()?)?
-                    }
+                    Some(column_ids) => column_ids.assign(&field)?,
                     // `evolve_metadata` strips column-mapping annotations introduced into a
                     // mapping-disabled table whose original schema had none. Existing residual
                     // annotations are preserved.

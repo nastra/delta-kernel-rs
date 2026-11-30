@@ -15,9 +15,7 @@ use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
 use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::{
-    ColumnIdAllocator, ColumnMappingMode, TableFeature, try_assign_flat_column_mapping_info,
-};
+use crate::table_features::{ColumnIdAllocator, ColumnMappingMode, TableFeature};
 use crate::transaction::schema_evolution::{
     describe_new_field, metadata_with_schema, reject_metadata_columns, validate_new_field,
 };
@@ -56,7 +54,7 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
     // Unlike incremental operations, a replacement can drop fields. The property is then the only
     // record of their ids, so a table without it is rejected even if no field is added.
-    column_ids.max_id_mut()?;
+    column_ids.require_configured()?;
 
     // Dropping every column would leave a table that can no longer be scanned, and re-added columns
     // get fresh identities, so the data would be lost.
@@ -156,10 +154,10 @@ fn assign_field_identities(
     let fields = schema
         .fields()
         .map(|field| {
-            // Retained fields skip `try_assign_flat_column_mapping_info`, which rejects the
+            // Retained fields skip `ColumnIdAllocator::assign`, which rejects the
             // Kernel-maintained nested ids they may carry.
             let Some(id) = field.column_mapping_id() else {
-                return try_assign_flat_column_mapping_info(field, column_ids.max_id_mut()?);
+                return column_ids.assign(field);
             };
             let mut field = field.clone();
             if let Some(current) = current_fields.get(&id) {
