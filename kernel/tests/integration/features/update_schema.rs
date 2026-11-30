@@ -1410,8 +1410,7 @@ fn with_container_fields(
 async fn updated_schema_adds_and_drops_fields_inside_retained_containers(
     #[values("array_element", "map_value", "map_key")] container: &str,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, _, engine, snapshot) =
-        column_mapping_table(struct_container_schema())?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(struct_container_schema())?;
     // JSON map keys are strings, so `sk` is written as null.
     let batch = batch_from_json(
         &snapshot,

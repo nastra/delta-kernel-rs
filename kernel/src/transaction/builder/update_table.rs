@@ -770,9 +770,7 @@ mod tests {
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::expressions::ColumnName;
-    use crate::expressions::column_name;
+    use crate::expressions::{ColumnName, column_name};
     use crate::schema::{DataType, StructField, StructType, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
@@ -1962,30 +1960,9 @@ mod tests {
         Ok((engine, snapshot))
     }
 
-    #[test]
-    fn updated_schema_rejects_dropping_a_clustering_column() -> Result<()> {
-        let (engine, snapshot) = create_clustered_column_mapping_table()?;
-        let schema = snapshot.schema();
-        let without_name = StructType::try_new([schema.field("id").unwrap().clone()])?;
-        let error = snapshot
-            .clone()
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .with_updated_schema(Arc::new(without_name))
-            .build(&engine, Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Cannot drop clustering column 'name'"),
-            "{error}"
-        );
-        let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
-        assert_eq!(reloaded.version(), snapshot.version());
-        Ok(())
-    }
-
     #[rstest]
-    fn updated_schema_handles_a_nested_clustering_column(
+    fn updated_schema_keeps_renamed_and_rejects_dropped_clustering_columns(
+        #[values(column_name!("name"), column_name!("address.city"))] clustering_column: ColumnName,
         #[values(false, true)] drop: bool,
     ) -> Result<()> {
         let engine = SyncEngine::in_memory();
@@ -1995,30 +1972,50 @@ mod tests {
         ])?;
         let schema = Arc::new(StructType::try_new([
             StructField::nullable("id", DataType::INTEGER),
+            StructField::nullable("name", DataType::STRING),
             StructField::nullable("address", address),
         ])?);
         let snapshot = create_table("memory:///", schema, "test", true)
             .with_table_properties([(COLUMN_MAPPING_MODE, "name")])
             .with_data_layout(DataLayout::Clustered {
-                columns: vec![column_name!("address.city")],
+                columns: vec![clustering_column.clone()],
             })
             .build(&engine, Box::new(FileSystemCommitter::new()))?
             .commit(&engine)?
             .unwrap_post_commit_snapshot();
+
+        // Drop or rename the leaf of `clustering_column` within its parent struct.
+        let (leaf, parent) = clustering_column.path().split_last().unwrap();
+        let renamed_leaf = format!("{leaf}_renamed");
+        let edit = |fields: &StructType| -> Result<StructType> {
+            let edited = fields
+                .fields()
+                .filter_map(|field| match field.name() == leaf {
+                    true if drop => None,
+                    true => Some(field.with_name(renamed_leaf.as_str())),
+                    false => Some(field.clone()),
+                });
+            Ok(StructType::try_new(edited)?)
+        };
         let schema = snapshot.schema();
-        let DataType::Struct(address) = schema.field("address").unwrap().data_type() else {
-            panic!("address is a struct");
+        let updated = match parent {
+            [] => edit(&schema)?,
+            [parent] => {
+                let mut parent_field = schema.field(parent).unwrap().clone();
+                let DataType::Struct(inner) = parent_field.data_type() else {
+                    panic!("{parent} is a struct");
+                };
+                parent_field.data_type = edit(inner)?.into();
+                StructType::try_new(schema.fields().map(|field| {
+                    if field.name() == parent {
+                        parent_field.clone()
+                    } else {
+                        field.clone()
+                    }
+                }))?
+            }
+            _ => panic!("clustering columns here are at most two levels deep"),
         };
-        let city = address.field("city").unwrap();
-        let zip = address.field("zip").unwrap().clone();
-        let address_fields = if drop {
-            vec![zip]
-        } else {
-            vec![city.with_name("town"), zip]
-        };
-        let mut new_address = schema.field("address").unwrap().clone();
-        new_address.data_type = StructType::try_new(address_fields)?.into();
-        let updated = StructType::try_new([schema.field("id").unwrap().clone(), new_address])?;
 
         let result = snapshot
             .clone()
@@ -2028,9 +2025,9 @@ mod tests {
         if drop {
             let error = result.unwrap_err();
             assert!(
-                error
-                    .to_string()
-                    .contains("Cannot drop clustering column 'address.city'"),
+                error.to_string().contains(&format!(
+                    "Cannot drop clustering column '{clustering_column}'"
+                )),
                 "{error}"
             );
             let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
@@ -2044,7 +2041,9 @@ mod tests {
             snapshot.reader().get_physical_clustering_columns(&engine)?
         );
         let infos = reader.get_clustering_column_infos(&engine)?.unwrap();
-        assert_eq!(infos[0].logical_column, column_name!("address.town"));
+        let renamed_path = parent.iter().cloned().chain([renamed_leaf]);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].logical_column, ColumnName::new(renamed_path));
         Ok(())
     }
 
@@ -2092,33 +2091,6 @@ mod tests {
         let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
         assert_eq!(reloaded.version(), snapshot.version() + 1);
         assert_eq!(reloaded.schema(), snapshot.schema());
-        Ok(())
-    }
-
-    #[test]
-    fn updated_schema_rename_keeps_clustering_column() -> Result<()> {
-        let (engine, snapshot) = create_clustered_column_mapping_table()?;
-        let schema = snapshot.schema();
-        let renamed = StructType::try_new([
-            schema.field("id").unwrap().clone(),
-            schema.field("name").unwrap().with_name("label"),
-        ])?;
-        let committed = snapshot
-            .clone()
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .with_updated_schema(Arc::new(renamed))
-            .build(&engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&engine)?
-            .unwrap_post_commit_snapshot();
-
-        let reader = committed.reader();
-        assert_eq!(
-            reader.get_physical_clustering_columns(&engine)?,
-            snapshot.reader().get_physical_clustering_columns(&engine)?
-        );
-        let infos = reader.get_clustering_column_infos(&engine)?.unwrap();
-        assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].logical_column, column_name!("label"));
         Ok(())
     }
 
