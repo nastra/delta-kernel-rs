@@ -134,23 +134,10 @@ fn is_iceberg_compat_enabled(configuration: &HashMap<String, String>) -> bool {
 /// adding the preview next to a supported stable form would upgrade the protocol on every update,
 /// including property-only ones.
 fn is_already_supported(table_config: &TableConfiguration, feature: &TableFeature) -> bool {
-    let other_form = match feature {
-        TableFeature::VariantType => Some(TableFeature::VariantTypePreview),
-        TableFeature::VariantTypePreview => Some(TableFeature::VariantType),
-        TableFeature::VariantShredding => Some(TableFeature::VariantShreddingPreview),
-        TableFeature::VariantShreddingPreview => Some(TableFeature::VariantShredding),
-        TableFeature::TypeWidening => Some(TableFeature::TypeWideningPreview),
-        TableFeature::TypeWideningPreview => Some(TableFeature::TypeWidening),
-        TableFeature::Collations => Some(TableFeature::CollationsPreview),
-        TableFeature::CollationsPreview => Some(TableFeature::Collations),
-        TableFeature::FileType => Some(TableFeature::FileTypePreview),
-        TableFeature::FileTypePreview => Some(TableFeature::FileType),
-        TableFeature::CatalogManaged => Some(TableFeature::CatalogOwnedPreview),
-        TableFeature::CatalogOwnedPreview => Some(TableFeature::CatalogManaged),
-        _ => None,
-    };
     table_config.is_feature_supported(feature)
-        || other_form.is_some_and(|other| table_config.is_feature_supported(&other))
+        || feature
+            .alternate_form()
+            .is_some_and(|other| table_config.is_feature_supported(&other))
 }
 
 /// Rejects configuration transitions that Kernel does not support on existing tables.
@@ -926,33 +913,41 @@ mod tests {
         read_config
     }
 
+    type PrepareUpdate = fn(&TableConfiguration) -> Result<PreparedUpdateTableMetadata>;
+
     #[rstest]
-    #[case::property_added("property_added")]
-    #[case::property_removed("property_removed")]
-    #[case::string_column_added("string_column_added")]
-    #[case::file_column_added("file_column_added")]
-    fn update_on_stable_file_type_table_keeps_protocol(#[case] update: &str) {
+    #[case::property_added(|c: &TableConfiguration| {
+        prepare_update_table_metadata(c, with_configuration(c, &[("app.key", Some("value"))]), false)
+    })]
+    #[case::property_removed(|c: &TableConfiguration| {
+        prepare_update_table_metadata(c, with_configuration(c, &[("app.owner", None)]), false)
+    })]
+    #[case::string_column_added(|c: &TableConfiguration| {
+        add_column(c, StructField::nullable("added", DataType::STRING))
+    })]
+    #[case::file_column_added(|c: &TableConfiguration| {
+        add_column(c, StructField::nullable("added", DataType::file_type()))
+    })]
+    fn update_on_stable_file_type_table_keeps_protocol(#[case] update: PrepareUpdate) {
         let read_config = stable_file_type_table();
-        let prepared = match update {
-            "property_added" => {
-                let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-                prepare_update_table_metadata(&read_config, requested, false)
-            }
-            "property_removed" => {
-                let requested = with_configuration(&read_config, &[("app.owner", None)]);
-                prepare_update_table_metadata(&read_config, requested, false)
-            }
-            "string_column_added" => add_column(
-                &read_config,
-                StructField::nullable("added", DataType::STRING),
-            ),
-            "file_column_added" => add_column(
-                &read_config,
-                StructField::nullable("added", DataType::file_type()),
-            ),
-            other => panic!("unexpected update {other}"),
-        }
+        let prepared = update(&read_config).unwrap();
+        assert!(!prepared.should_emit_protocol);
+        assert_eq!(prepared.table_config.protocol(), read_config.protocol());
+    }
+
+    #[test]
+    fn variant_column_on_preview_variant_table_keeps_protocol() {
+        let (_engine, snapshot, _tempdir) = load_test_table("unshredded-variant").unwrap();
+        let read_config = snapshot.table_configuration().clone();
+        assert!(read_config.is_feature_supported(&TableFeature::VariantTypePreview));
+        assert!(!read_config.is_feature_supported(&TableFeature::VariantType));
+
+        let prepared = add_column(
+            &read_config,
+            StructField::nullable("added", DataType::unshredded_variant()),
+        )
         .unwrap();
+
         assert!(!prepared.should_emit_protocol);
         assert_eq!(prepared.table_config.protocol(), read_config.protocol());
     }

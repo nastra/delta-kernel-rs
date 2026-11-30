@@ -886,6 +886,26 @@ impl TableFeature {
     #[cfg(test)]
     pub(crate) const EMPTY_LIST: Vec<TableFeature> = vec![];
 
+    /// Returns the other form of a feature that has both a preview and a stable name, or `None`
+    /// for features with a single name.
+    pub(crate) fn alternate_form(&self) -> Option<TableFeature> {
+        match self {
+            TableFeature::VariantType => Some(TableFeature::VariantTypePreview),
+            TableFeature::VariantTypePreview => Some(TableFeature::VariantType),
+            TableFeature::VariantShredding => Some(TableFeature::VariantShreddingPreview),
+            TableFeature::VariantShreddingPreview => Some(TableFeature::VariantShredding),
+            TableFeature::TypeWidening => Some(TableFeature::TypeWideningPreview),
+            TableFeature::TypeWideningPreview => Some(TableFeature::TypeWidening),
+            TableFeature::Collations => Some(TableFeature::CollationsPreview),
+            TableFeature::CollationsPreview => Some(TableFeature::Collations),
+            TableFeature::FileType => Some(TableFeature::FileTypePreview),
+            TableFeature::FileTypePreview => Some(TableFeature::FileType),
+            TableFeature::CatalogManaged => Some(TableFeature::CatalogOwnedPreview),
+            TableFeature::CatalogOwnedPreview => Some(TableFeature::CatalogManaged),
+            _ => None,
+        }
+    }
+
     pub(crate) fn feature_type(&self) -> FeatureType {
         match self {
             TableFeature::CatalogManaged
