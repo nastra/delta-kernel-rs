@@ -560,7 +560,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    Ok(evolve_metadata(table_config, changes)?)
+    evolve_metadata(table_config, changes).map_err(Into::into)
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.

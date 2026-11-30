@@ -12,8 +12,8 @@ use crate::actions::{Metadata, Protocol};
 use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, LEGACY_READER_FEATURES,
-    LEGACY_WRITER_FEATURES, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
+    ColumnMappingMode, FeatureType, IcebergCompatValidationContext, LEGACY_WRITER_FEATURES,
+    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
     TableFeature, V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
@@ -307,19 +307,20 @@ fn upgrade_protocol(
         || !new_reader_features.is_empty())
     .then(|| {
         // A legacy reader version implies reader features that need a matching writer version,
-        // such as `columnMapping` on reader 2 with writer 2, so keep only supported ones.
+        // such as `columnMapping` on reader 2 with writer 2, so keep only supported ones. On reader
+        // version 3 the filter keeps every listed feature.
         let mut features: Vec<_> = extract_enabled_reader_features(protocol)
             .into_iter()
             .filter(|feature| table_config.is_feature_supported(feature))
             .collect();
         features.extend(new_reader_features);
-        // Also list reader-writer features that the protocol names only as writer features.
-        let orphans: Vec<_> = LEGACY_READER_FEATURES
-            .iter()
-            .filter(|feature| writer_features.contains(feature) && !features.contains(feature))
-            .cloned()
-            .collect();
-        features.extend(orphans);
+        // Every reader-writer feature must also be a reader feature. This also repairs the
+        // delta-spark shape with `columnMapping` listed only in `writerFeatures` (#3110).
+        for feature in &writer_features {
+            if feature.feature_type() == FeatureType::ReaderWriter && !features.contains(feature) {
+                features.push(feature.clone());
+            }
+        }
         features
     });
     let min_reader_version = if reader_features.is_some() {
