@@ -924,7 +924,8 @@ fn collated_string_field(name: &str) -> StructField {
 /// An update on a legacy reader 1 / writer 2 table commits a writer 7 protocol that keeps the
 /// features writer 2 implies. A writer-only feature keeps reader version 1 without reader features;
 /// a reader-writer feature moves it to reader version 3. The protocol must survive a checkpoint and
-/// a reload, and time travel to version 0 must still read the legacy protocol.
+/// a reload, after a checkpoint or checksum, and time travel to version 0 must still read the
+/// legacy protocol.
 #[rstest]
 #[case::writer_only_feature(
     collated_string_field("added"),
@@ -945,7 +946,7 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
     #[case] expected_reader_version: i32,
     #[case] expected_reader_features: Option<&[TableFeature]>,
     #[case] expected_writer_features: &[TableFeature],
-    #[values(false, true)] checkpoint: bool,
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     write_raw_v0(
@@ -965,11 +966,7 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    let post_commit = if checkpoint {
-        post_commit.checkpoint(engine.as_ref(), None)?.1
-    } else {
-        post_commit
-    };
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = reloaded.table_configuration().protocol();
@@ -1021,9 +1018,14 @@ async fn writer_only_feature_on_reader_3_table_keeps_existing_reader_features(
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    then.apply(post_commit, engine.as_ref())?;
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        post_commit.table_configuration().protocol()
+    );
+    assert_eq!(reloaded.schema(), post_commit.schema());
     let protocol = reloaded.table_configuration().protocol();
     assert_eq!(protocol.min_reader_version(), 3);
     assert_eq!(
@@ -2565,9 +2567,14 @@ async fn property_only_alter_on_iceberg_compat_v2_table_assigns_missing_nested_i
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    then.apply(post_commit, engine.as_ref())?;
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        post_commit.table_configuration().protocol()
+    );
+    assert_eq!(reloaded.schema(), post_commit.schema());
     assert_eq!(
         reloaded.table_configuration().protocol(),
         snapshot.table_configuration().protocol()
