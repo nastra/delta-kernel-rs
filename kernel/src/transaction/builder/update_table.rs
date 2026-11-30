@@ -260,7 +260,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Adds a nullable top-level column to the table schema.
     ///
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
-    /// must be nullable because existing data files do not contain it. Its name must not equal a
+    /// it and every field nested in it must be nullable because existing data files do not
+    /// contain it. Its name must not equal a
     /// configured materialized row-tracking column name. On column-mapping tables, Kernel assigns
     /// or preserves column-mapping IDs and physical names.
     ///
@@ -275,10 +276,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// An empty `parent` targets the root schema. At the root, the name must not equal a configured
     /// materialized row-tracking column name. Path segments may traverse nested structs, array
-    /// elements, map keys, and map values, but the resolved parent must be a struct. The field must
-    /// be nullable, must not be a metadata column, and must not collide case-insensitively with a
-    /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
-    /// physical names.
+    /// elements, map keys, and map values, but the resolved parent must be a struct. The field and
+    /// every field nested in it must be nullable. The field must not be a metadata column, and must
+    /// not collide case-insensitively with a sibling. On column-mapping tables, Kernel assigns or
+    /// preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column_at(mut self, parent: ColumnName, field: StructField) -> Self {

@@ -19,8 +19,8 @@ use crate::table_features::{
     try_assign_flat_column_mapping_info, validate_max_column_id_property,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
-use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::utils::FoldWithOption as _;
+use crate::transforms::{SchemaTransform, for_each_column_field_in, transform_output_type};
+use crate::utils::{FoldWithOption as _, require};
 
 /// A schema evolution operation to be applied to a table.
 ///
@@ -92,8 +92,40 @@ impl<'a> SchemaTransform<'a> for AddedFieldMetadataValidator {
     }
 }
 
-pub(crate) fn reject_generated_or_identity_metadata(field: &StructField) -> KernelResult<()> {
+fn reject_generated_or_identity_metadata(field: &StructField) -> KernelResult<()> {
     AddedFieldMetadataValidator.transform_struct_field(field)
+}
+
+/// Validates a field that a schema change adds at `path`, including its nested fields.
+///
+/// Existing data files do not contain the field, so readers must be able to return NULL for it and
+/// every field nested in it.
+pub(crate) fn validate_new_field(field: &StructField, path: &ColumnName) -> KernelResult<()> {
+    reject_generated_or_identity_metadata(field)?;
+    reject_metadata_columns(field)?;
+    for_each_column_field_in(field, |nested| {
+        require!(
+            nested.is_nullable(),
+            KernelError::schema(format!(
+                "Cannot add non-nullable field {}: existing data files do not contain it",
+                describe_new_field(nested, field, path)
+            ))
+        );
+        Ok(())
+    })
+}
+
+/// Names `nested`, a field of the new field `root` at `path`, in an error message.
+pub(crate) fn describe_new_field(
+    nested: &StructField,
+    root: &StructField,
+    path: &ColumnName,
+) -> String {
+    if std::ptr::eq(nested, root) {
+        format!("'{path}'")
+    } else {
+        format!("'{}' under '{path}'", nested.name())
+    }
 }
 
 fn set_field_nullable(parent: &mut StructType, name: &str) -> KernelResult<()> {
@@ -153,18 +185,9 @@ pub(crate) fn apply_schema_operations(
         let mut root = DataType::from(schema);
         match op {
             SchemaOperation::AddColumn { parent, field } => {
-                reject_generated_or_identity_metadata(&field)?;
-                reject_metadata_columns(&field)?;
-                // Validate field is nullable (Delta protocol requires added columns to be
-                // nullable so existing data files can return NULL for the new column)
-                // NOTE: non-nullable columns depend on invariants feature
-                if !field.is_nullable() {
-                    return Err(KernelError::schema(format!(
-                        "Cannot add non-nullable column '{}'. Added columns must be nullable \
-                         because existing data files do not contain this column.",
-                        field.name()
-                    )));
-                }
+                let parent_path = parent.as_ref().map_or(&[][..], ColumnName::path);
+                let field_path = parent_path.iter().chain([field.name()]).cloned();
+                validate_new_field(&field, &ColumnName::new(field_path))?;
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
@@ -179,7 +202,6 @@ pub(crate) fn apply_schema_operations(
                     // annotations are preserved.
                     field
                 };
-                let parent_path = parent.as_ref().map_or(&[][..], ColumnName::path);
                 add_field(
                     root.struct_at_path(parent_path)?,
                     field,
@@ -397,6 +419,25 @@ mod tests {
         "already exists"
     )]
     #[case::non_nullable(simple_schema(), vec![add_col("age", false)], "non-nullable")]
+    #[case::nested_non_nullable(
+        simple_schema(),
+        vec![SchemaOperation::add_column(
+            None,
+            StructField::nullable(
+                "addr",
+                StructType::try_new([StructField::not_null("city", DataType::STRING)]).unwrap(),
+            ),
+        )],
+        "Cannot add non-nullable field 'city' under 'addr'"
+    )]
+    #[case::non_nullable_in_nested_parent(
+        nested_schema(),
+        vec![SchemaOperation::add_column(
+            column_name!("address"),
+            StructField::not_null("zip", DataType::STRING),
+        )],
+        "Cannot add non-nullable field 'address.zip'"
+    )]
     #[case::invalid_parquet_char(
         simple_schema(),
         vec![add_col("foo,bar", true)],

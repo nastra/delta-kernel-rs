@@ -107,7 +107,7 @@ configuration. If any check fails, `build()` returns an error and no commit is a
 | Rule | Why |
 |------|-----|
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
-| The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. |
+| The field and every field nested in it must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
 | The field name must not be a materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |

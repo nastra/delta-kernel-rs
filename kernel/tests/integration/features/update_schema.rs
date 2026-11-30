@@ -464,7 +464,7 @@ type SchemaEdit = fn(&StructType) -> Vec<StructField>;
         StructField::nullable("new", DataType::LONG)
             .add_metadata([("delta.typeChanges", MetadataValue::String("[]".into()))]),
     ),
-    "Cannot add field 'new' under 'new' with Kernel-managed metadata 'delta.typeChanges'"
+    "Cannot add field 'new' with Kernel-managed metadata 'delta.typeChanges'"
 )]
 #[case::nested_new_field_with_parquet_field_id(
     |s: &StructType| appended(

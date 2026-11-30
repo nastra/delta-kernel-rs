@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::actions::Metadata;
 use crate::expressions::ColumnName;
-use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
+use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
 use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
@@ -21,7 +21,7 @@ use crate::table_features::{
     validate_max_column_id_property,
 };
 use crate::transaction::schema_evolution::{
-    metadata_with_schema, reject_generated_or_identity_metadata, reject_metadata_columns,
+    describe_new_field, metadata_with_schema, reject_metadata_columns, validate_new_field,
 };
 use crate::transforms::{for_each_column_field, for_each_column_field_in};
 use crate::utils::require;
@@ -97,7 +97,7 @@ pub(crate) fn evolve_metadata_to_schema(
         validate_field_update(update)?;
     }
     for added in &diff.added_fields {
-        validate_added_field(added)?;
+        validate_added_field(&added.field, &added.path)?;
     }
     validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
     // Property updates cannot enable change data feed on an existing table, so the read
@@ -277,35 +277,15 @@ fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructFiel
 }
 
 /// Validates a field that is new in the updated schema, including its nested fields.
-fn validate_added_field(added: &FieldChange) -> KernelResult<()> {
-    let path = &added.path;
-    // Existing data files do not contain the field, so readers must be able to return NULL.
-    require!(
-        added.field.is_nullable(),
-        KernelError::schema(format!(
-            "Cannot add non-nullable field '{path}': existing data files do not contain it"
-        ))
-    );
-    reject_generated_or_identity_metadata(&added.field)?;
-    for_each_column_field_in(&added.field, |field| {
-        // Every new struct field must be nullable, including fields nested in structs, arrays, and
-        // maps of the added field.
+fn validate_added_field(field: &StructField, path: &ColumnName) -> KernelResult<()> {
+    validate_new_field(field, path)?;
+    for_each_column_field_in(field, |nested| {
+        let name = describe_new_field(nested, field, path);
         require!(
-            field.is_nullable(),
-            KernelError::schema(format!(
-                "Cannot add non-nullable field '{}' under '{path}': existing data files do not \
-                 contain it",
-                field.name()
-            ))
-        );
-        require!(
-            field
+            nested
                 .get_config_value(&ColumnMetadataKey::CurrentDefault)
                 .is_none(),
-            KernelError::schema(format!(
-                "Cannot add field '{}' under '{path}' with a default value",
-                field.name()
-            ))
+            KernelError::schema(format!("Cannot add field {name} with a default value"))
         );
         // Kernel maintains these for existing fields; a new field has no history or file ids.
         let managed_key = [
@@ -315,11 +295,10 @@ fn validate_added_field(added: &FieldChange) -> KernelResult<()> {
             ColumnMetadataKey::InternalColumn,
         ]
         .into_iter()
-        .find(|key| field.get_config_value(key).is_some());
+        .find(|key| nested.get_config_value(key).is_some());
         if let Some(key) = managed_key {
             return Err(KernelError::schema(format!(
-                "Cannot add field '{}' under '{path}' with Kernel-managed metadata '{}'",
-                field.name(),
+                "Cannot add field {name} with Kernel-managed metadata '{}'",
                 key.as_ref()
             )));
         }
