@@ -162,6 +162,16 @@ struct IdentityAssigner<'b> {
 impl<'a> SchemaTransform<'a> for IdentityAssigner<'_> {
     transform_output_type!(|'a, T| KernelResult<Cow<'a, T>>);
 
+    // `StructType::try_new` rejects duplicate field names, which a caller's unvalidated schema
+    // may contain.
+    fn transform_struct(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        let fields = stype
+            .fields()
+            .map(|field| Ok(self.transform_struct_field(field)?.into_owned()))
+            .collect::<KernelResult<Vec<_>>>()?;
+        Ok(Cow::Owned(StructType::try_new(fields)?))
+    }
+
     fn transform_struct_field(
         &mut self,
         field: &'a StructField,
