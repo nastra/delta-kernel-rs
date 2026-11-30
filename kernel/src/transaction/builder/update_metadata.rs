@@ -210,11 +210,12 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
     let Some(value) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
         return Ok(());
     };
-    let formats: Vec<&str> = if value.is_empty() {
-        Vec::new()
-    } else {
-        value.split(',').map(str::trim).collect()
-    };
+    // Trailing empty segments are dropped, as Java's `String.split` does, so `iceberg,` is valid.
+    let mut segments: Vec<&str> = value.split(',').collect();
+    while segments.last() == Some(&"") {
+        segments.pop();
+    }
+    let formats: Vec<&str> = segments.into_iter().map(str::trim).collect();
     if formats
         .iter()
         .any(|format| !UNIVERSAL_FORMATS.contains(format))
@@ -988,6 +989,13 @@ mod tests {
     #[case::iceberg_with_one_compat_version("iceberg", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
     #[case::hudi("hudi", &[], None)]
     #[case::empty("", &[], None)]
+    #[case::trailing_comma("iceberg,", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
+    #[case::whitespace_around_formats(" iceberg , hudi ", &[(ENABLE_ICEBERG_COMPAT_V2, "true")], None)]
+    #[case::empty_interior_format(
+        "iceberg,,hudi",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
+        Some("Each value must be in the set")
+    )]
     #[case::unknown_format(
         "iceberg,delta",
         &[(ENABLE_ICEBERG_COMPAT_V2, "true")],
