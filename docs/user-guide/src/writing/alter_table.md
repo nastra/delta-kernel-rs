@@ -115,8 +115,8 @@ error and no commit is attempted.
 When the evolved schema needs a table feature that the protocol lacks, Kernel adds it and the
 commit includes a Protocol action. For example, adding a `TIMESTAMP_NTZ` column adds the
 `timestampNtz` feature. Features the table already supports are kept. Unlike CREATE TABLE, an
-update does not add the `invariants` feature for non-null fields nested in an added column, as
-Java Kernel derives `invariants` only from `delta.invariants` annotations. See
+update does not add the `invariants` feature for non-null fields nested in an added column:
+deriving it from nullability would also upgrade existing tables on property-only updates. See
 [`UpdateTableTransactionBuilder`](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html).
 
 Whenever the transaction commits Metadata, `build()` validates the whole resulting table

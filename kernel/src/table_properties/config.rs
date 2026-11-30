@@ -104,8 +104,8 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
 
 /// TODO: make these editable once `prepare_update_table_metadata` derives the features they
 /// enable. Making `delta.columnMapping.mode`, `delta.enableRowTracking` or
-/// `delta.enableIcebergCompatV3` editable makes its transition checks reachable; add end-to-end
-/// tests for them then.
+/// `delta.enableIcebergCompatV3` editable exposes its transition checks, which reject every change
+/// except column mapping `none` -> `name`; add end-to-end tests for them then.
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
     recognized(APPEND_ONLY),
     recognized(COLUMN_MAPPING_MODE),
