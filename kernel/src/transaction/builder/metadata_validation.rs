@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-use crate::schema::{ColumnMetadataKey, MetadataValue, StructField};
+use crate::schema::StructField;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    IcebergCompatValidationContext, V2_VALIDATOR, V3_VALIDATOR, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, IcebergCompatValidationContext, V2_VALIDATOR, V3_VALIDATOR,
+    validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING,
@@ -50,12 +51,11 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
         return Ok(());
     };
     // Trailing empty segments are dropped, so `iceberg,` is valid.
-    let listed = value.trim_end_matches(',');
-    let formats: Vec<&str> = if listed.is_empty() {
-        Vec::new()
-    } else {
-        listed.split(',').map(str::trim).collect()
-    };
+    let formats: Vec<&str> = value
+        .trim_end_matches(',')
+        .split_terminator(',')
+        .map(str::trim)
+        .collect();
     if formats
         .iter()
         .any(|format| !UNIVERSAL_FORMATS.contains(format))
@@ -107,16 +107,10 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
             }
             continue;
         };
-        // A field's physical name is its annotation when present, which column mapping requires,
-        // and its name otherwise. Other writers resolve an annotation left over on a table with
-        // column mapping disabled too, so the annotation is checked in every mode.
+        // Other writers resolve a physical-name annotation left over on a table with column
+        // mapping disabled too, so the annotation is resolved as in `name` mode.
         let conflicts = |field: &StructField| {
-            let annotated =
-                match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
-                    Some(MetadataValue::String(physical_name)) => Some(physical_name),
-                    _ => None,
-                };
-            field.name() == name || annotated == Some(name)
+            field.name() == name || field.physical_name(ColumnMappingMode::Name) == name
         };
         if schema.fields().any(conflicts) {
             return Err(KernelError::generic(format!(
