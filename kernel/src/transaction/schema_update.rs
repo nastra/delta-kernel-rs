@@ -29,12 +29,6 @@ use crate::{KernelError, KernelResult};
 
 /// Replaces the table schema with `schema` and returns the evolved metadata.
 ///
-/// Supported changes are nullable field additions, drops, renames, reordering within a struct,
-/// non-protocol metadata changes such as comments, and nullability relaxation. Existing fields
-/// keep their column-mapping IDs and physical names; new fields get fresh IDs above
-/// `delta.columnMapping.maxColumnId`. The property never decreases and is also raised when it is
-/// below the largest ID in the current schema.
-///
 /// The result is not validated against the table protocol; callers derive any required protocol
 /// features and validate the final table configuration.
 pub(crate) fn evolve_metadata_to_schema(
