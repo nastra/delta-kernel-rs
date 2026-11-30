@@ -692,6 +692,16 @@ mod tests {
         &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],
         AllowedTypeWidening::IcebergV2
     )]
+    #[case::iceberg_compat_v1_supported(
+        &[TYPE_WIDENING],
+        &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV1],
+        AllowedTypeWidening::IcebergV2
+    )]
+    #[case::iceberg_compat_v3_supported_not_enabled(
+        &[TYPE_WIDENING],
+        &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV3],
+        AllowedTypeWidening::Delta
+    )]
     #[case::iceberg_compat_v3_enabled(
         &[TYPE_WIDENING, ("delta.enableIcebergCompatV3", "true")],
         &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV3],
