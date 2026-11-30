@@ -329,8 +329,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Supported changes are adding nullable fields, dropping fields, renaming fields, reordering
     /// fields within their struct, changing comments and other non-protocol field metadata, and
     /// relaxing nullability. Existing fields keep their physical names, so data files are not
-    /// rewritten, and `delta.columnMapping.maxColumnId` never decreases. As with
-    /// [`add_column`](Self::add_column), `build()` adds any table feature the new schema requires.
+    /// rewritten, and `delta.columnMapping.maxColumnId` never decreases. `build()` adds any table
+    /// feature the new schema requires, as described in
+    /// [Schema changes](UpdateTableTransactionBuilder#schema-changes).
     /// The schema can be combined with property changes in the same transaction.
     ///
     /// The table must use column mapping. [`build`](Self::build) rejects any other change,
@@ -340,7 +341,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///   or identity metadata, or Kernel-managed metadata;
     /// - changes to protocol-defined field metadata, such as generation expressions or defaults;
     /// - dropping or renaming a partition column or a `delta.dataSkippingStatsColumns` column,
-    ///   dropping a clustering column, or renaming a collated field.
+    ///   dropping a clustering column, or renaming a collated field;
+    /// - adding or renaming a top-level field to a configured materialized row-tracking column
+    ///   name.
     ///
     /// It also rejects tables with CHECK constraints, and the table guards listed on
     /// [`build`](Self::build) apply. It cannot be combined with
