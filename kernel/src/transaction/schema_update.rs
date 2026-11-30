@@ -6,6 +6,7 @@
 //! [`Snapshot::schema`](crate::Snapshot::schema)). Fields without column-mapping metadata are new
 //! and receive fresh identities; Kernel never accepts a caller-chosen identity for a new field.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,15 +14,13 @@ use crate::actions::Metadata;
 use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{
-    ArrayType, ColumnMetadataKey, DataType, FieldMetadataKeyKind, MapType, StructField, StructType,
-};
+use crate::schema::{ColumnMetadataKey, FieldMetadataKeyKind, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{ColumnIdAllocator, ColumnMappingMode, TableFeature};
 use crate::transaction::schema_evolution::{
     metadata_with_schema, reject_metadata_columns, validate_new_field,
 };
-use crate::transforms::for_each_column_field;
+use crate::transforms::{SchemaTransform, for_each_column_field, transform_output_type};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -153,48 +152,45 @@ fn assign_field_identities(
     current_fields: &HashMap<i64, &StructField>,
     column_ids: &mut ColumnIdAllocator,
 ) -> KernelResult<StructType> {
-    let fields = schema
-        .fields()
-        .map(|field| {
-            // Retained fields skip `ColumnIdAllocator::assign`, which rejects the
-            // Kernel-maintained nested ids they may carry.
-            let Some(id) = field.column_mapping_id() else {
-                return column_ids.assign(field);
-            };
-            let mut field = field.clone();
-            if let Some(current) = current_fields.get(&id) {
-                inherit_kernel_managed_metadata(&mut field, current);
-            }
-            field.data_type =
-                assign_identities_in_type(&field.data_type, current_fields, column_ids)?;
-            Ok(field)
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-    StructType::try_new(fields)
+    let mut assigner = IdentityAssigner {
+        current_fields,
+        column_ids,
+    };
+    Ok(assigner.transform_struct(schema)?.into_owned())
 }
 
-fn assign_identities_in_type(
-    data_type: &DataType,
-    current_fields: &HashMap<i64, &StructField>,
-    column_ids: &mut ColumnIdAllocator,
-) -> KernelResult<DataType> {
-    Ok(match data_type {
-        DataType::Struct(struct_type) => {
-            assign_field_identities(struct_type, current_fields, column_ids)?.into()
+struct IdentityAssigner<'b> {
+    current_fields: &'b HashMap<i64, &'b StructField>,
+    column_ids: &'b mut ColumnIdAllocator,
+}
+
+impl<'a> SchemaTransform<'a> for IdentityAssigner<'_> {
+    transform_output_type!(|'a, T| KernelResult<Cow<'a, T>>);
+
+    fn transform_struct_field(
+        &mut self,
+        field: &'a StructField,
+    ) -> KernelResult<Cow<'a, StructField>> {
+        // Retained fields skip `ColumnIdAllocator::assign`, which rejects the Kernel-maintained
+        // nested ids they may carry.
+        let Some(id) = field.column_mapping_id() else {
+            return Ok(Cow::Owned(self.column_ids.assign(field)?));
+        };
+        let mut field = self.recurse_into_struct_field(field)?.into_owned();
+        if let Some(current) = self.current_fields.get(&id) {
+            inherit_kernel_managed_metadata(&mut field, current);
         }
-        DataType::Array(array_type) => ArrayType::new(
-            assign_identities_in_type(array_type.element_type(), current_fields, column_ids)?,
-            array_type.contains_null(),
-        )
-        .into(),
-        DataType::Map(map_type) => MapType::new(
-            assign_identities_in_type(map_type.key_type(), current_fields, column_ids)?,
-            assign_identities_in_type(map_type.value_type(), current_fields, column_ids)?,
-            map_type.value_contains_null(),
-        )
-        .into(),
-        other => other.clone(),
-    })
+        Ok(Cow::Owned(field))
+    }
+
+    // Column mapping does not apply to the fields inside variant and file values.
+    fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        Ok(Cow::Borrowed(stype))
+    }
+
+    fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        Ok(Cow::Borrowed(stype))
+    }
 }
 
 /// Copies the Kernel-maintained metadata of `current` onto its retained copy `field`.
