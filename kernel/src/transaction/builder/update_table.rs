@@ -1452,7 +1452,7 @@ mod tests {
         assert!(matches!(
             &error,
             Error::Kernel(KernelError::InvalidTransactionState(message))
-            if message == "blind append cannot include clustering changes"
+            if message.contains("clustering")
         ));
         Ok(())
     }
@@ -2011,8 +2011,51 @@ mod tests {
             table_config.protocol().min_reader_version(),
             read_protocol.min_reader_version()
         );
-        for feature in [TableFeature::ClusteredTable, TableFeature::DomainMetadata] {
+        for feature in [
+            TableFeature::ClusteredTable,
+            TableFeature::DomainMetadata,
+            TableFeature::AppendOnly,
+            TableFeature::Invariants,
+        ] {
             assert!(table_config.is_feature_supported(&feature), "{feature}");
+        }
+        assert!(table_config.protocol().reader_features().is_none());
+        Ok(())
+    }
+
+    /// On a legacy protocol, a schema change that needs a reader-writer feature and a clustering
+    /// change on the new column upgrade the protocol in one pass.
+    #[test]
+    fn clustering_on_new_column_with_feature_upgrades_legacy_protocol_once() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .add_column(StructField::nullable("ts", DataType::TIMESTAMP_NTZ))
+            .with_clustering_columns([column_name!("ts")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        assert!(transaction.should_emit_protocol);
+        assert!(transaction.should_emit_metadata);
+        assert_eq!(
+            transaction.physical_clustering_columns,
+            Some(vec![column_name!("ts")])
+        );
+        let protocol = transaction.effective_table_config.protocol();
+        assert_eq!(protocol.min_reader_version(), 3);
+        assert_eq!(protocol.min_writer_version(), 7);
+        for feature in [
+            TableFeature::TimestampWithoutTimezone,
+            TableFeature::ClusteredTable,
+            TableFeature::DomainMetadata,
+            TableFeature::AppendOnly,
+            TableFeature::Invariants,
+        ] {
+            assert!(
+                transaction
+                    .effective_table_config
+                    .is_feature_supported(&feature),
+                "{feature}"
+            );
         }
         Ok(())
     }

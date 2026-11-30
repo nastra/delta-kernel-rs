@@ -476,8 +476,10 @@ mod tests {
     use strum::IntoEnumIterator as _;
 
     use super::*;
+    use crate::clustering::resolve_physical_clustering_columns;
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
+    use crate::expressions::column_name;
     use crate::object_store::memory::InMemory;
     use crate::schema::{ArrayType, DataType, MapType, StructField, schema_ref};
     use crate::table_properties::{
@@ -485,6 +487,7 @@ mod tests {
         IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
     };
     use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
     use crate::unit_test_utils::{load_test_table, test_schema_flat};
 
@@ -544,6 +547,54 @@ mod tests {
             .unwrap()
             .get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds)
             .cloned()
+    }
+
+    /// Enabling column mapping with clustering required upgrades the protocol in one pass, and
+    /// clustering columns resolve to the physical names that enabling `name` assigns: the current
+    /// names. The public property setters do not accept `delta.columnMapping.mode` yet.
+    #[rstest]
+    fn enabling_column_mapping_with_clustering_required(
+        #[values(DataLayout::None, DataLayout::clustered(["id"]))] layout: DataLayout,
+    ) {
+        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let schema = schema_ref! {
+            nullable "id": INTEGER,
+            nullable "address": {
+                nullable "city": STRING,
+            },
+        };
+        let read_config = create_table("memory:///", schema, "test", true)
+            .with_data_layout(layout)
+            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .unwrap()
+            .commit(&engine)
+            .unwrap()
+            .unwrap_post_commit_snapshot()
+            .table_configuration()
+            .clone();
+        assert!(!read_config.is_feature_supported(&TableFeature::ColumnMapping));
+        let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
+
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, true).unwrap();
+
+        assert!(prepared.should_emit_protocol);
+        let table_config = &prepared.table_config;
+        for feature in [
+            TableFeature::ColumnMapping,
+            TableFeature::ClusteredTable,
+            TableFeature::DomainMetadata,
+        ] {
+            assert!(table_config.is_feature_supported(&feature), "{feature}");
+        }
+        assert_eq!(table_config.column_mapping_mode(), ColumnMappingMode::Name);
+        let city = column_name!("address.city");
+        let physical = resolve_physical_clustering_columns(
+            table_config.logical_schema_ref(),
+            std::slice::from_ref(&city),
+            table_config.column_mapping_mode(),
+        )
+        .unwrap();
+        assert_eq!(physical, vec![city]);
     }
 
     #[rstest]
