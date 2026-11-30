@@ -140,7 +140,7 @@ fn allowed_type_widening(table_config: &TableConfiguration) -> AllowedTypeWideni
     .iter()
     .any(|feature| table_config.is_feature_enabled(feature));
     if !enabled {
-        return AllowedTypeWidening::None;
+        return AllowedTypeWidening::Disabled;
     }
     let iceberg_compat = [TableFeature::IcebergCompatV1, TableFeature::IcebergCompatV2]
         .iter()
@@ -606,14 +606,14 @@ mod tests {
     const TYPE_WIDENING: (&str, &str) = ("delta.enableTypeWidening", "true");
 
     #[rstest::rstest]
-    #[case::not_enabled(&[], &[TableFeature::TypeWidening], AllowedTypeWidening::None)]
+    #[case::not_enabled(&[], &[TableFeature::TypeWidening], AllowedTypeWidening::Disabled)]
     #[case::enabled(&[TYPE_WIDENING], &[TableFeature::TypeWidening], AllowedTypeWidening::Delta)]
     #[case::preview_enabled(
         &[TYPE_WIDENING],
         &[TableFeature::TypeWideningPreview],
         AllowedTypeWidening::Delta
     )]
-    #[case::property_without_feature(&[TYPE_WIDENING], &[], AllowedTypeWidening::None)]
+    #[case::property_without_feature(&[TYPE_WIDENING], &[], AllowedTypeWidening::Disabled)]
     #[case::iceberg_compat_v2_supported_not_enabled(
         &[TYPE_WIDENING],
         &[TableFeature::TypeWidening, TableFeature::ColumnMapping, TableFeature::IcebergCompatV2],

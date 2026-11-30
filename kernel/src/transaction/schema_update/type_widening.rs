@@ -41,11 +41,10 @@ pub(super) fn apply_type_changes(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AllowedTypeWidening {
     /// Type widening is not enabled.
-    None,
+    Disabled,
     /// Every widening the Delta protocol supports.
     Delta,
-    /// The Iceberg V2 subset, required while `icebergCompatV1` or `icebergCompatV2` is supported,
-    /// even if it is not enabled, or while `icebergCompatV3` is enabled.
+    /// Only the widenings Iceberg V2 supports.
     IcebergV2,
 }
 
@@ -214,7 +213,7 @@ impl TypeChangeRecorder<'_> {
             return Ok(());
         };
         require!(
-            self.widening != AllowedTypeWidening::None,
+            self.widening != AllowedTypeWidening::Disabled,
             KernelError::schema(format!(
                 "Cannot change the type of existing field '{path}' from {} to {}: type widening \
                  is not enabled on the table",
