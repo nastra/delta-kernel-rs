@@ -574,20 +574,14 @@ fn try_new_update_table<MODE: ExecutionMode>(
         } else {
             (effective_table_config, false, false)
         };
-    // Columns resolve against the final schema and column mapping mode. Unlike CREATE TABLE, an
-    // empty list is valid here and clears the clustering columns. Writes in this transaction
-    // collect statistics for the clustering columns it commits.
+    // Resolve against the final schema; an empty list clears the clustering columns.
     let (physical_clustering_columns, system_domain_metadata_additions) = match clustering_columns {
         Some(columns) => {
-            let physical_columns = if columns.is_empty() {
-                Vec::new()
-            } else {
-                resolve_physical_clustering_columns(
-                    effective_table_config.logical_schema_ref(),
-                    &columns,
-                    effective_table_config.column_mapping_mode(),
-                )?
-            };
+            let physical_columns = resolve_physical_clustering_columns(
+                effective_table_config.logical_schema_ref(),
+                &columns,
+                effective_table_config.column_mapping_mode(),
+            )?;
             let domain_metadata = create_clustering_domain_metadata(&physical_columns);
             (Some(physical_columns), vec![domain_metadata])
         }

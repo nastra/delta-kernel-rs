@@ -69,13 +69,12 @@ pub(crate) struct ClusteringColumnInfo {
 /// This function performs comprehensive validation of clustering columns:
 ///
 /// **Structural validations:**
-/// 1. At least one column must be specified
-/// 2. No duplicate columns
+/// 1. No duplicate columns
 ///
 /// **Schema validations:**
-/// 3. Column paths must resolve in the schema (including nested paths through structs and `file`
+/// 2. Column paths must resolve in the schema (including nested paths through structs and `file`
 ///    columns)
-/// 4. Leaf field must have a type eligible for min/max statistics. For `file` sub-fields,
+/// 3. Leaf field must have a type eligible for min/max statistics. For `file` sub-fields,
 ///    `checksum` and `inline` are rejected because they have only null-count statistics.
 ///
 /// Both top-level and nested columns are supported. For nested columns, all intermediate
@@ -89,13 +88,6 @@ pub(crate) fn validate_clustering_columns(
     columns: &[ColumnName],
 ) -> KernelResult<()> {
     use std::collections::HashSet;
-
-    // Structural validation: at least one column required
-    if columns.is_empty() {
-        return Err(KernelError::generic(
-            "Clustering requires at least one column",
-        ));
-    }
 
     // Validate each column and check for duplicates
     let mut seen = HashSet::new();
@@ -129,16 +121,13 @@ pub(crate) fn validate_clustering_columns(
 /// Resolves logical clustering columns against `schema` and returns their physical paths.
 ///
 /// Names match the schema case-insensitively and are then validated by
-/// [`validate_clustering_columns`], so an empty list is rejected. The returned paths keep the
-/// input order and are the values stored in the `delta.clustering` domain.
+/// [`validate_clustering_columns`]. The returned paths keep the input order and are the values
+/// stored in the `delta.clustering` domain; an empty list resolves to an empty list.
 pub(crate) fn resolve_physical_clustering_columns(
     schema: &StructType,
     logical_columns: &[ColumnName],
     column_mapping_mode: ColumnMappingMode,
 ) -> KernelResult<Vec<ColumnName>> {
-    // Normalize clustering column names to match schema casing. This allows users
-    // to specify clustering columns case-insensitively (e.g. schema has columns
-    // "A", "B", "C" and user clusters by "c", "a").
     let normalized = normalize_column_names_to_schema_casing(schema, logical_columns);
     validate_clustering_columns(schema, &normalized)?;
     normalized
@@ -451,7 +440,6 @@ mod tests {
 
     /// Test various structural validation error cases.
     #[rstest::rstest]
-    #[case::empty_columns(vec![], "at least one column")]
     #[case::duplicate_columns(vec!["id", "id"], "Duplicate clustering column")]
     fn test_validate_clustering_structural_errors(
         #[case] column_names: Vec<&str>,
@@ -469,6 +457,14 @@ mod tests {
             result.unwrap_err().to_string().contains(expected_error),
             "Expected error containing '{expected_error}'"
         );
+    }
+
+    #[test]
+    fn resolve_physical_clustering_columns_accepts_empty_list() {
+        let schema = schema! { not_null "id": INTEGER };
+        let resolved =
+            resolve_physical_clustering_columns(&schema, &[], ColumnMappingMode::None).unwrap();
+        assert!(resolved.is_empty());
     }
 
     #[test]

@@ -299,7 +299,7 @@ fn validate_partition_columns(
 /// Handles all [`DataLayout`] variants:
 ///
 /// - **None**: Returns defaults (no domain metadata, no clustering/partition columns).
-/// - **Clustered**: Validates clustering columns, resolves to physical names, adds the
+/// - **Clustered**: Requires at least one column, validates clustering columns, resolves to physical names, adds the
 ///   `ClusteredTable` feature, creates clustering domain metadata.
 /// - **Partitioned**: Validates partition columns and stores logical names. No domain metadata or
 ///   special features are needed (partitioning is a core Delta feature).
@@ -313,6 +313,11 @@ fn apply_data_layout(
         DataLayout::None => Ok(DataLayoutResult::default()),
 
         DataLayout::Clustered { columns } => {
+            if columns.is_empty() {
+                return Err(KernelError::generic(
+                    "Clustering requires at least one column",
+                ));
+            }
             let physical_columns = resolve_physical_clustering_columns(
                 effective_schema,
                 columns,
@@ -2115,6 +2120,7 @@ mod tests {
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
     #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
     #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "Duplicate partition column")]
+    #[case::clustered_empty(DataLayout::Clustered { columns: vec![] }, "Clustering requires at least one column")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]
     fn test_apply_data_layout_validation_errors(
