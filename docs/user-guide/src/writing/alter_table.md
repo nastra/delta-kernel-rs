@@ -1,6 +1,6 @@
 # Altering a table
 
-To change an existing Delta table's schema or table properties, you configure an existing-table
+To change an existing Delta table's schema, table properties, or clustering columns, you configure an existing-table
 transaction and commit it. A standalone ALTER commit updates metadata without rewriting data files.
 The same builder also supports schema evolution and property updates alongside a write.
 
@@ -213,8 +213,11 @@ let result = snapshot
     .commit(&engine)?;
 ```
 
-An empty list clears the clustering columns, and calling the method on an unclustered table enables
-clustering. Partitioned tables cannot be clustered. See the
+An empty list clears the clustering columns. Calling the method on an unclustered table, even with an
+empty list, enables clustering: Kernel adds the `clustering` and `domainMetadata` table features and the
+commit includes a Protocol action (a legacy protocol is upgraded to table features). Features are never
+removed. This follows Delta Kernel Java; Spark's `ALTER TABLE ... CLUSTER BY NONE` leaves an unclustered
+table unchanged. Partitioned tables cannot be clustered. See the
 [`with_clustering_columns` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html)
 for validation rules.
 
