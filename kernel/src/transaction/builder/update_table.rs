@@ -56,6 +56,11 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// for a `TIMESTAMP_NTZ` column, `build()` adds the feature and the transaction also commits a
 /// Protocol action. Every feature the table already supports is kept.
 ///
+/// Whenever the transaction emits Metadata, `build()` validates the whole resulting table
+/// configuration, so any schema or property change can fail on existing table state it does not
+/// touch. On column-mapped IcebergCompat tables, `build()` also assigns missing nested
+/// column-mapping ids and updates `delta.columnMapping.maxColumnId`.
+///
 /// Set `data_change` when constructing the builder: `true` for logical data changes, or `false`
 /// for metadata-only changes and data-preserving rewrites. `ALTER TABLE` requires `false` and at
 /// least one schema or property change, while blind append requires `true`.
@@ -168,11 +173,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// adds always emit Metadata, including when every value already matches the current
     /// configuration. Data operations skip unchanged values so Metadata is emitted only when at
     /// least one added value actually changes.
-    ///
-    /// When Metadata is emitted, [`build`](Self::build) validates the whole resulting table
-    /// configuration, so a property update can fail on existing table state it does not touch. On
-    /// column-mapped IcebergCompat tables, it also assigns missing nested column-mapping ids and
-    /// updates `delta.columnMapping.maxColumnId`.
     pub fn with_table_properties_added<I, K, V>(mut self, properties: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -251,7 +251,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Adds a nullable field under `parent` in the table schema.
     ///
-    /// An empty `parent` targets the root schema. Path segments may traverse nested structs, array
+    /// An empty `parent` targets the root schema. At the root, the name must not equal a configured
+    /// materialized row-tracking column name. Path segments may traverse nested structs, array
     /// elements, map keys, and map values, but the resolved parent must be a struct. The field must
     /// be nullable, must not be a metadata column, and must not collide case-insensitively with a
     /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and

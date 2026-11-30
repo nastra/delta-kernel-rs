@@ -1,9 +1,5 @@
-//! Protocol and metadata preparation for updates to an existing table.
-//!
-//! [`prepare_update_table_metadata`] takes the requested metadata of an update (the read
-//! snapshot's metadata with the schema and property changes applied), derives the protocol
-//! features that the final schema requires, validates the transition from the read snapshot, and
-//! validates the final table configuration.
+//! Protocol and metadata preparation for updates to an existing table. See
+//! [`prepare_update_table_metadata`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,9 +30,11 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// Derives and validates the table configuration for `requested`, the metadata an update commits.
 ///
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
-/// applied. The result retains every protocol feature of `read_config` and adds the features the
-/// final schema requires, using the same rules as CREATE TABLE, plus `columnMapping` when name
-/// mode is enabled. The protocol changes only when a feature is added.
+/// applied. The result retains every protocol feature of `read_config` and adds the features that
+/// the data types and annotations of the final schema require (the schema-driven features CREATE
+/// TABLE also derives), plus `columnMapping` when name mode is enabled. Unlike CREATE TABLE, an
+/// update does not add `invariants` for non-null fields. The protocol changes only when a feature
+/// is added.
 ///
 /// Supported transitions from `read_config`:
 /// - The column mapping mode may only change from `none` to `name`, and not together with a schema
@@ -46,9 +44,9 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// - When column mapping and IcebergCompat V2 or V3 are enabled, array and map slots without
 ///   `delta.columnMapping.nested.ids` are assigned ids.
 ///
-/// The final configuration must be writable by Kernel and pass the IcebergCompat write checks
-/// (including the rejection of `deletionVectors` support on `icebergCompatV2` tables), the
-/// row-tracking column-name checks, and the UniForm configuration checks.
+/// The final configuration must pass the write-time checks CREATE TABLE also runs (Kernel write
+/// support, IcebergCompat, UniForm, and row-tracking column names), and an `icebergCompatV2` table
+/// must not support `deletionVectors`.
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
     requested: Metadata,
@@ -227,7 +225,6 @@ mod tests {
     }
 
     /// Returns the read metadata with `changes` applied: `Some` sets a key, `None` removes it.
-    /// Stands in for property updates that the public setters do not accept yet.
     fn with_configuration(
         read_config: &TableConfiguration,
         changes: &[(&str, Option<&str>)],
