@@ -668,55 +668,39 @@ async fn updated_schema_rejects_dropping_or_renaming_partition_columns(
     Ok(())
 }
 
-#[tokio::test]
-async fn updated_schema_rejects_change_data_feed_reserved_names() -> delta_kernel::Result<()> {
-    let (_temp_dir, _, engine, snapshot) =
-        column_mapping_table(flat_schema(), &[("delta.enableChangeDataFeed", "true")])?;
-    let updated = with_fields(appended(
-        &snapshot.schema(),
-        StructField::nullable("_change_type", DataType::STRING),
-    ));
-    assert_update_rejected(
-        &snapshot,
-        engine.as_ref(),
-        updated,
-        "is reserved for Change Data Feed",
-    );
-    Ok(())
-}
-
 #[rstest]
+#[case::change_data_feed("delta.enableChangeDataFeed", None, "is reserved for Change Data Feed")]
+#[case::row_id(
+    "delta.enableRowTracking",
+    Some("delta.rowTracking.materializedRowIdColumnName"),
+    "because it is reserved for internal use"
+)]
+#[case::row_commit_version(
+    "delta.enableRowTracking",
+    Some("delta.rowTracking.materializedRowCommitVersionColumnName"),
+    "because it is reserved for internal use"
+)]
 #[tokio::test]
-async fn updated_schema_rejects_reserved_row_tracking_column_names(
+async fn updated_schema_rejects_reserved_column_names(
+    #[case] feature_property: &str,
+    #[case] name_key: Option<&str>,
+    #[case] expected: &str,
     #[values(false, true)] rename: bool,
-    #[values(
-        "delta.rowTracking.materializedRowIdColumnName",
-        "delta.rowTracking.materializedRowCommitVersionColumnName"
-    )]
-    key: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, _, engine, snapshot) =
-        column_mapping_table(flat_schema(), &[("delta.enableRowTracking", "true")])?;
-    let reserved = snapshot.table_configuration().metadata().configuration()[key].clone();
+        column_mapping_table(flat_schema(), &[(feature_property, "true")])?;
+    let configuration = snapshot.table_configuration().metadata().configuration();
+    let reserved = name_key.map_or("_change_type", |key| configuration[key].as_str());
     let schema = snapshot.schema();
     let updated = if rename {
-        with_fields([
-            field(&schema, "id"),
-            field(&schema, "name").with_name(reserved.as_str()),
-            field(&schema, "zip"),
-        ])
+        with_fields(map_field(&schema, "name", |name| name.with_name(reserved)))
     } else {
         with_fields(appended(
             &schema,
-            StructField::nullable(reserved.as_str(), DataType::STRING),
+            StructField::nullable(reserved, DataType::STRING),
         ))
     };
-    assert_update_rejected(
-        &snapshot,
-        engine.as_ref(),
-        updated,
-        "because it is reserved for internal use",
-    );
+    assert_update_rejected(&snapshot, engine.as_ref(), updated, expected);
     Ok(())
 }
 
