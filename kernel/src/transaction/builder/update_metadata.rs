@@ -33,13 +33,22 @@ const UNIVERSAL_FORMATS: [&str; 2] = ["hudi", "iceberg"];
 /// What an update asks of [`prepare_update_table_metadata`] besides its requested metadata.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct UpdateMetadataIntent {
-    /// The update changes the schema. Column mapping cannot be enabled in the same update.
+    /// The update changes the schema, so it emits a Metadata action. Column mapping cannot be
+    /// enabled in the same update.
     pub(super) has_schema_changes: bool,
-    /// Emit a Metadata action even if the prepared metadata equals the read snapshot's, as ALTER
-    /// TABLE does for property changes that repeat current values.
+    /// Emit a Metadata action even if the prepared metadata equals the read snapshot's, for
+    /// example for property changes that repeat current values.
     pub(super) force_emit_metadata: bool,
     /// Add the `clustering` feature and its `domainMetadata` dependency.
     pub(super) clustering_required: bool,
+}
+
+impl UpdateMetadataIntent {
+    /// Whether the update needs [`prepare_update_table_metadata`]. An update without metadata or
+    /// clustering changes skips it, so a plain write never commits a metadata rewrite.
+    pub(super) fn requires_preparation(&self) -> bool {
+        self.has_schema_changes || self.force_emit_metadata || self.clustering_required
+    }
 }
 
 /// Table configuration that an update to an existing table commits.
@@ -48,7 +57,8 @@ pub(super) struct PreparedUpdateTableMetadata {
     pub(super) table_config: TableConfiguration,
     /// `true` if the protocol differs from the read snapshot's protocol.
     pub(super) should_emit_protocol: bool,
-    /// `true` if emission is forced or the metadata differs from the read snapshot's. Preparation
+    /// `true` if the update changes the schema, forces emission, or the metadata differs from the
+    /// read snapshot's. Preparation
     /// can rewrite metadata that the update did not change, for example IcebergCompat nested ids.
     pub(super) should_emit_metadata: bool,
 }
@@ -124,7 +134,9 @@ pub(super) fn prepare_update_table_metadata(
     writer_features.retain(|feature| !read_config.is_feature_supported_in_any_form(feature));
     let should_emit_protocol = !writer_features.is_empty();
     let metadata = requested.with_configuration(configuration);
-    let should_emit_metadata = intent.force_emit_metadata || metadata != *read_config.metadata();
+    let should_emit_metadata = intent.has_schema_changes
+        || intent.force_emit_metadata
+        || metadata != *read_config.metadata();
     let table_config = if should_emit_protocol {
         TableConfiguration::try_new(
             metadata,
@@ -388,6 +400,22 @@ mod tests {
     use crate::transforms::{SchemaTransform, transform_output_type};
     use crate::unit_test_utils::{load_test_table, test_schema_flat};
 
+    fn intent(has_schema_changes: bool, clustering_required: bool) -> UpdateMetadataIntent {
+        UpdateMetadataIntent {
+            has_schema_changes,
+            clustering_required,
+            ..Default::default()
+        }
+    }
+
+    /// Prepares an update without schema, forced-emission, or clustering intent.
+    fn prepare(
+        read_config: &TableConfiguration,
+        requested: Metadata,
+    ) -> Result<PreparedUpdateTableMetadata> {
+        prepare_update_table_metadata(read_config, requested, UpdateMetadataIntent::default())
+    }
+
     fn create_test_table(schema: SchemaRef, properties: &[(&str, &str)]) -> TableConfiguration {
         let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
         create_table("memory:///", schema, "test", true)
@@ -407,14 +435,7 @@ mod tests {
     ) -> Result<PreparedUpdateTableMetadata> {
         let metadata =
             evolve_metadata(read_config, vec![SchemaOperation::add_column(None, field)])?;
-        prepare_update_table_metadata(
-            read_config,
-            metadata,
-            UpdateMetadataIntent {
-                has_schema_changes: true,
-                ..Default::default()
-            },
-        )
+        prepare_update_table_metadata(read_config, metadata, intent(true, false))
     }
 
     /// Returns the read metadata with `changes` applied: `Some` sets a key, `None` removes it.
@@ -480,15 +501,8 @@ mod tests {
         assert!(!read_config.is_feature_supported(&TableFeature::ColumnMapping));
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared = prepare_update_table_metadata(
-            &read_config,
-            requested,
-            UpdateMetadataIntent {
-                clustering_required: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, intent(false, true)).unwrap();
 
         assert!(prepared.should_emit_protocol);
         let table_config = &prepared.table_config;
@@ -791,9 +805,7 @@ mod tests {
         let read_config = create_test_table(schema, &[]);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared =
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default())
-                .unwrap();
+        let prepared = prepare(&read_config, requested).unwrap();
 
         let config = &prepared.table_config;
         assert!(prepared.should_emit_protocol);
@@ -858,10 +870,7 @@ mod tests {
             prepare_update_table_metadata(
                 &read_config,
                 requested,
-                UpdateMetadataIntent {
-                    has_schema_changes,
-                    ..Default::default()
-                },
+                intent(has_schema_changes, false),
             ),
             expected,
         );
@@ -958,9 +967,7 @@ mod tests {
             .unwrap();
 
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared =
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default())
-                .unwrap();
+        let prepared = prepare(&read_config, requested).unwrap();
 
         let config = &prepared.table_config;
         assert!(!prepared.should_emit_protocol);
@@ -985,9 +992,7 @@ mod tests {
     fn iceberg_compat_update_with_complete_nested_ids_keeps_schema() {
         let read_config = iceberg_compat_v2_table();
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared =
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default())
-                .unwrap();
+        let prepared = prepare(&read_config, requested).unwrap();
         assert_eq!(
             prepared.table_config.logical_schema(),
             read_config.logical_schema()
@@ -1018,7 +1023,7 @@ mod tests {
         .unwrap();
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         assert_error_contains(
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default()),
+            prepare(&read_config, requested),
             "Table features [deletionVectors] are incompatible with icebergCompatV2",
         );
     }
@@ -1035,8 +1040,7 @@ mod tests {
     ) {
         let read_config = iceberg_compat_v2_table();
         let requested = with_configuration(&read_config, changes);
-        let result =
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default());
+        let result = prepare(&read_config, requested);
         match expected_error {
             Some(expected) => assert_error_contains(result, expected),
             None => {
@@ -1084,10 +1088,10 @@ mod tests {
 
     #[rstest]
     #[case::property_added(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, with_configuration(c, &[("app.key", Some("value"))]), UpdateMetadataIntent::default())
+        prepare(c, with_configuration(c, &[("app.key", Some("value"))]))
     })]
     #[case::property_removed(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, with_configuration(c, &[("app.owner", None)]), UpdateMetadataIntent::default())
+        prepare(c, with_configuration(c, &[("app.owner", None)]))
     })]
     #[case::string_column_added(|c: &TableConfiguration| {
         add_column(c, StructField::nullable("added", DataType::STRING))
@@ -1136,9 +1140,7 @@ mod tests {
         .unwrap();
 
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared =
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default())
-                .unwrap();
+        let prepared = prepare(&read_config, requested).unwrap();
 
         assert_eq!(
             prepared.table_config.logical_schema(),
@@ -1153,10 +1155,14 @@ mod tests {
         );
     }
 
-    /// A clustering-only update reports the metadata rewrite that preparation makes, here the
-    /// stale max column id, so the caller commits a Metadata action only in that case.
+    /// Preparation emits Metadata when emission is forced or when it rewrites the metadata, here
+    /// the stale max column id; an update that only adds a feature emits none.
     #[rstest]
-    fn clustering_only_update_reports_metadata_rewrite(#[values(false, true)] stale: bool) {
+    fn should_emit_metadata_is_forced_or_reflects_rewrite(
+        #[values(false, true)] force_emit_metadata: bool,
+        #[values(false, true)] stale: bool,
+        #[values(false, true)] clustering_required: bool,
+    ) {
         let created = iceberg_compat_v2_table();
         let read_config = if stale {
             TableConfiguration::try_new(
@@ -1171,21 +1177,21 @@ mod tests {
         };
         let requested = read_config.metadata().clone();
 
-        let prepared = prepare_update_table_metadata(
-            &read_config,
-            requested,
-            UpdateMetadataIntent {
-                clustering_required: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let intent = UpdateMetadataIntent {
+            force_emit_metadata,
+            clustering_required,
+            ..Default::default()
+        };
 
-        assert_eq!(prepared.should_emit_metadata, stale);
-        assert!(
+        let prepared = prepare_update_table_metadata(&read_config, requested, intent).unwrap();
+
+        assert_eq!(prepared.should_emit_metadata, force_emit_metadata || stale);
+        assert_eq!(prepared.should_emit_protocol, clustering_required);
+        assert_eq!(
             prepared
                 .table_config
-                .is_feature_supported(&TableFeature::ClusteredTable)
+                .is_feature_supported(&TableFeature::ClusteredTable),
+            clustering_required
         );
     }
 
@@ -1244,9 +1250,7 @@ mod tests {
         assert_eq!(read_config.protocol().min_writer_version(), 2);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared =
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default())
-                .unwrap();
+        let prepared = prepare(&read_config, requested).unwrap();
 
         assert!(prepared.should_emit_protocol);
         let protocol = prepared.table_config.protocol();
@@ -1299,15 +1303,8 @@ mod tests {
             .with_schema(Arc::new(schema))
             .unwrap();
 
-        let prepared = prepare_update_table_metadata(
-            &read_config,
-            requested,
-            UpdateMetadataIntent {
-                has_schema_changes: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, intent(true, false)).unwrap();
 
         assert!(
             !prepared
@@ -1351,7 +1348,7 @@ mod tests {
         .unwrap();
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         assert_error_contains(
-            prepare_update_table_metadata(&read_config, requested, UpdateMetadataIntent::default()),
+            prepare(&read_config, requested),
             "is reserved for internal use",
         );
     }

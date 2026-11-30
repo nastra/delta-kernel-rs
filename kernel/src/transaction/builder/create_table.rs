@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
-use crate::clustering::{create_clustering_domain_metadata, resolve_physical_clustering_columns};
+use crate::clustering::resolve_clustering_domain_metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::validation::validate_schema;
@@ -298,8 +298,8 @@ fn validate_partition_columns(
 /// Handles all [`DataLayout`] variants:
 ///
 /// - **None**: Returns defaults (no domain metadata, no clustering/partition columns).
-/// - **Clustered**: Requires at least one column, validates clustering columns, resolves to physical names, adds the
-///   `ClusteredTable` feature, creates clustering domain metadata.
+/// - **Clustered**: Requires at least one column, validates clustering columns, resolves to
+///   physical names, adds the `ClusteredTable` feature, creates clustering domain metadata.
 /// - **Partitioned**: Validates partition columns and stores logical names. No domain metadata or
 ///   special features are needed (partitioning is a core Delta feature).
 fn apply_data_layout(
@@ -317,19 +317,14 @@ fn apply_data_layout(
                     "Clustering requires at least one column",
                 ));
             }
-            let physical_columns = resolve_physical_clustering_columns(
-                effective_schema,
-                columns,
-                column_mapping_mode,
-            )?;
+            let (physical_columns, dm) =
+                resolve_clustering_domain_metadata(effective_schema, columns, column_mapping_mode)?;
 
             add_feature_to_lists(
                 TableFeature::ClusteredTable,
                 &mut validated.reader_features,
                 &mut validated.writer_features,
             );
-
-            let dm = create_clustering_domain_metadata(&physical_columns);
 
             Ok(DataLayoutResult {
                 system_domain_metadata: vec![dm],
@@ -1179,7 +1174,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::datatypes::Schema as ArrowSchema;
     use crate::arrow::record_batch::RecordBatch;
-    use crate::clustering::validate_clustering_columns;
+    use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
@@ -2117,7 +2112,7 @@ mod tests {
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
     #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
     #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "Duplicate partition column")]
-    #[case::clustered_empty(DataLayout::Clustered { columns: vec![] }, "Clustering requires at least one column")]
+    #[case::clustered_empty(DataLayout::Clustered { columns: vec![] }, "at least one column")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]
     fn test_apply_data_layout_validation_errors(

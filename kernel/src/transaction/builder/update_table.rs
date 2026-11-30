@@ -8,8 +8,8 @@ use delta_kernel_derive::internal_api;
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use super::update_metadata::{UpdateMetadataIntent, prepare_update_table_metadata};
-use crate::actions::{DomainMetadata, Metadata};
-use crate::clustering::{create_clustering_domain_metadata, resolve_physical_clustering_columns};
+use crate::actions::Metadata;
+use crate::clustering::resolve_clustering_domain_metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::StructField;
@@ -40,10 +40,10 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 ///
 /// # Schema changes
 ///
-/// Use **ALTER TABLE** for a standalone metadata change without changing table data, such as
+/// Use **ALTER TABLE** for a standalone metadata change that writes no data files, such as
 /// adding a nullable column, setting table properties, or changing clustering columns with
-/// [`with_clustering_columns`](UpdateTableTransactionBuilder::with_clustering_columns), without
-/// writing data files. Select [`UpdateTableOperation::AlterTable`].
+/// [`with_clustering_columns`](UpdateTableTransactionBuilder::with_clustering_columns). Select
+/// [`UpdateTableOperation::AlterTable`].
 ///
 /// Use **schema evolution during a write** to change the schema while writing or rewriting data
 /// files in the same transaction. Select the data operation, such as
@@ -300,9 +300,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// ones.
     ///
     /// Existing files are not rewritten or checked for statistics on the new columns; files
-    /// written from this transaction on collect statistics for them. The commit also includes a
-    /// Metadata action if preparing the table configuration rewrites the metadata, for example a
-    /// stale `delta.columnMapping.maxColumnId`.
+    /// written from this transaction on collect statistics for them. The commit may also include a
+    /// Metadata action, for example to repair a stale `delta.columnMapping.maxColumnId`.
     ///
     /// [`build`](Self::build) rejects partitioned tables, blind appends, columns that do not
     /// resolve, duplicate columns, and columns whose type does not support min/max statistics.
@@ -538,23 +537,24 @@ fn try_new_update_table<MODE: ExecutionMode>(
         )
     };
     let has_property_removes = !properties_removed.is_empty();
-    let force_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
     let metadata = if has_property_adds || has_property_removes {
         apply_table_property_changes(metadata, properties_added, properties_removed)
     } else {
         metadata
     };
+    if clustering_columns.is_some() {
+        reject_clustering_on_partitioned_table(&effective_table_config)?;
+    }
+    let intent = UpdateMetadataIntent {
+        has_schema_changes,
+        force_emit_metadata: has_property_adds || has_property_removes,
+        clustering_required: clustering_columns.is_some(),
+    };
+    let requires_preparation = intent.requires_preparation();
     let (effective_table_config, should_emit_metadata, should_emit_protocol) =
-        if force_emit_metadata || clustering_columns.is_some() {
-            let prepared = prepare_update_table_metadata(
-                &effective_table_config,
-                metadata,
-                UpdateMetadataIntent {
-                    has_schema_changes,
-                    force_emit_metadata,
-                    clustering_required: clustering_columns.is_some(),
-                },
-            )?;
+        if requires_preparation {
+            let prepared =
+                prepare_update_table_metadata(&effective_table_config, metadata, intent)?;
             (
                 prepared.table_config,
                 prepared.should_emit_metadata,
@@ -563,10 +563,15 @@ fn try_new_update_table<MODE: ExecutionMode>(
         } else {
             (effective_table_config, false, false)
         };
+    // Resolve against the final schema and column mapping mode.
     let (physical_clustering_columns, system_domain_metadata_additions) = match clustering_columns {
         Some(columns) => {
-            let change = plan_clustering_change(&effective_table_config, &columns)?;
-            (Some(change.physical_columns), vec![change.domain_metadata])
+            let (physical_columns, domain_metadata) = resolve_clustering_domain_metadata(
+                effective_table_config.logical_schema_ref(),
+                &columns,
+                effective_table_config.column_mapping_mode(),
+            )?;
+            (Some(physical_columns), vec![domain_metadata])
         }
         // No clustering change: keep the snapshot's columns (None if unclustered).
         None => (
@@ -596,37 +601,17 @@ fn try_new_update_table<MODE: ExecutionMode>(
     })
 }
 
-/// The clustering columns and `delta.clustering` domain an update commits.
-struct ClusteringChange {
-    physical_columns: Vec<ColumnName>,
-    domain_metadata: DomainMetadata,
-}
-
-/// Plans a requested clustering change against `final_config`, the prepared configuration.
-///
-/// Rejects partitioned tables, then resolves `requested` against the final schema and column
-/// mapping mode. An empty list clears the clustering columns.
-fn plan_clustering_change(
-    final_config: &TableConfiguration,
-    requested: &[ColumnName],
-) -> KernelResult<ClusteringChange> {
-    let partition_columns = final_config.metadata().partition_columns();
+/// Rejects a clustering change on a partitioned table. Partitioning and clustering are mutually
+/// exclusive, and an update cannot change the partition columns.
+fn reject_clustering_on_partitioned_table(table_config: &TableConfiguration) -> KernelResult<()> {
+    let partition_columns = table_config.metadata().partition_columns();
     if !partition_columns.is_empty() {
         return Err(KernelError::invalid_transaction_state(format!(
             "clustering columns cannot be set on a partitioned table (partition columns: [{}])",
             partition_columns.join(", ")
         )));
     }
-    let physical_columns = resolve_physical_clustering_columns(
-        final_config.logical_schema_ref(),
-        requested,
-        final_config.column_mapping_mode(),
-    )?;
-    let domain_metadata = create_clustering_domain_metadata(&physical_columns);
-    Ok(ClusteringChange {
-        physical_columns,
-        domain_metadata,
-    })
+    Ok(())
 }
 
 /// Applies `changes` to the schema of `table_config` and returns the evolved metadata. The result

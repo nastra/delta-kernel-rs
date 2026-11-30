@@ -349,8 +349,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // exclusive, so a single field makes staging both unrepresentable.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     manifest_write: Option<ManifestWrite>,
-    // Physical clustering columns this transaction commits: the requested columns for a clustering
-    // change, otherwise the snapshot's; `None` if unclustered. Drives forced stats collection.
+    // Physical clustering columns this transaction commits: the created or requested columns, or
+    // else the snapshot's; `None` if unclustered. Drives forced stats collection.
     physical_clustering_columns: Option<Vec<ColumnName>>,
     // PhantomType marker for transaction state (UpdateTable or CreateTable).
     // Zero-sized; only affects the type system.
@@ -2991,9 +2991,9 @@ mod tests {
     }
 
     #[rstest]
-    fn alter_with_only_protocol_or_system_domain_passes(
-        #[values(true, false)] protocol_only: bool,
-    ) -> Result<()> {
+    #[case::protocol_only(true)]
+    #[case::system_domain_only(false)]
+    fn alter_with_only_protocol_or_system_domain_passes(#[case] protocol_only: bool) -> Result<()> {
         let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
         txn.operation = CommitOperation::UpdateTable(UpdateTableOperation::AlterTable);
         txn.data_change = false;

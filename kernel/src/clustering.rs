@@ -66,12 +66,9 @@ pub(crate) struct ClusteringColumnInfo {
 
 /// Validates clustering columns against the table schema.
 ///
-/// This function performs comprehensive validation of clustering columns:
+/// Validates clustering columns:
 ///
-/// **Structural validations:**
 /// 1. No duplicate columns
-///
-/// **Schema validations:**
 /// 2. Column paths must resolve in the schema (including nested paths through structs and `file`
 ///    columns)
 /// 3. Leaf field must have a type eligible for min/max statistics. For `file` sub-fields,
@@ -134,6 +131,19 @@ pub(crate) fn resolve_physical_clustering_columns(
         .iter()
         .map(|column| get_any_level_column_physical_name(schema, column, column_mapping_mode))
         .collect()
+}
+
+/// Resolves logical clustering columns with [`resolve_physical_clustering_columns`] and creates
+/// the `delta.clustering` domain metadata that records them.
+pub(crate) fn resolve_clustering_domain_metadata(
+    schema: &StructType,
+    logical_columns: &[ColumnName],
+    column_mapping_mode: ColumnMappingMode,
+) -> KernelResult<(Vec<ColumnName>, DomainMetadata)> {
+    let physical_columns =
+        resolve_physical_clustering_columns(schema, logical_columns, column_mapping_mode)?;
+    let domain_metadata = create_clustering_domain_metadata(&physical_columns);
+    Ok((physical_columns, domain_metadata))
 }
 
 /// Creates domain metadata for clustering configuration.
