@@ -670,6 +670,41 @@ async fn updated_schema_rejects_change_data_feed_reserved_names() -> delta_kerne
 
 #[rstest]
 #[tokio::test]
+async fn updated_schema_rejects_reserved_row_tracking_column_names(
+    #[values(false, true)] rename: bool,
+    #[values(
+        "delta.rowTracking.materializedRowIdColumnName",
+        "delta.rowTracking.materializedRowCommitVersionColumnName"
+    )]
+    key: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, _, engine, snapshot) =
+        column_mapping_table(flat_schema(), &[("delta.enableRowTracking", "true")])?;
+    let reserved = snapshot.table_configuration().metadata().configuration()[key].clone();
+    let schema = snapshot.schema();
+    let updated = if rename {
+        with_fields([
+            field(&schema, "id"),
+            field(&schema, "name").with_name(reserved.as_str()),
+            field(&schema, "zip"),
+        ])
+    } else {
+        with_fields(appended(
+            &schema,
+            StructField::nullable(reserved.as_str(), DataType::STRING),
+        ))
+    };
+    assert_update_rejected(
+        &snapshot,
+        engine.as_ref(),
+        updated,
+        "because it is reserved for internal use",
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
 async fn updated_schema_adds_variant_and_file_columns(
     #[values(DataType::unshredded_variant(), DataType::file_type())] data_type: DataType,
 ) -> delta_kernel::Result<()> {
