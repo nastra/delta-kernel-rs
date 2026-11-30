@@ -5,9 +5,6 @@
 //! features that the final schema requires, validates the transition from the read snapshot, and
 //! validates the final table configuration. It mirrors the update path of Delta Kernel Java's
 //! `TransactionMetadataFactory`.
-//!
-//! [`prepare_clustering_columns`] then resolves requested clustering columns against that final
-//! configuration and adds the `clustering` feature when the protocol lacks it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -18,8 +15,6 @@ use super::create_table::{
     maybe_enable_timestamp_ntz, maybe_enable_variant_type,
 };
 use crate::actions::{Metadata, Protocol};
-use crate::clustering::resolve_physical_clustering_columns;
-use crate::expressions::ColumnName;
 use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -56,7 +51,9 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
 /// applied. The result retains every protocol feature of `read_config` and adds the features the
 /// final schema requires (`timestampNtz`, `variantType`, `collations`, `fileType-preview`), using
-/// the same rules as CREATE TABLE. The protocol changes only when a feature is added.
+/// the same rules as CREATE TABLE. If `clustering_required` is set, it also adds `clustering` (and
+/// its `domainMetadata` dependency), as Java's `performProtocolUpgrades` does with
+/// `clusteringRequired`. The protocol changes only when a feature is added.
 ///
 /// Transitions from `read_config` follow Java Kernel:
 /// - The column mapping mode may only change from `none` to `name`, and not together with a schema
@@ -72,6 +69,7 @@ pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
     requested: Metadata,
     has_schema_changes: bool,
+    clustering_required: bool,
 ) -> Result<PreparedUpdateTableMetadata> {
     let mut configuration = requested.configuration().clone();
     validate_transitions(read_config, &configuration, has_schema_changes)?;
@@ -110,6 +108,13 @@ pub(super) fn prepare_update_table_metadata(
     maybe_enable_timestamp_ntz(&schema, &mut derived);
     maybe_enable_collations(&schema, &mut derived);
     maybe_enable_file_type_preview(&schema, &mut derived);
+    if clustering_required {
+        add_feature_to_lists(
+            TableFeature::ClusteredTable,
+            &mut derived.reader_features,
+            &mut derived.writer_features,
+        );
+    }
     let ValidatedTableProperties {
         mut reader_features,
         mut writer_features,
@@ -134,69 +139,6 @@ pub(super) fn prepare_update_table_metadata(
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
-    })
-}
-
-/// Table configuration and physical clustering columns that a clustering change commits.
-#[derive(Debug)]
-pub(super) struct PreparedClusteringColumns {
-    pub(super) table_config: TableConfiguration,
-    /// `true` if the protocol of `table_config` gained the `clustering` feature.
-    pub(super) added_clustering_feature: bool,
-    /// Physical paths to record in the `delta.clustering` domain, in request order.
-    pub(super) physical_columns: Vec<ColumnName>,
-}
-
-/// Resolves `logical_columns` against `table_config`, the final configuration of the update, and
-/// adds the `clustering` feature (and its `domainMetadata` dependency) if the protocol lacks it.
-///
-/// Columns resolve against the final schema and column mapping mode, so they may name fields added
-/// by schema changes in the same update and get the physical names that enabling column mapping
-/// assigns. An empty list clears the clustering columns and skips resolution. The feature is never
-/// removed. Mirrors Java's `TransactionMetadataFactory.performProtocolUpgrades` (with
-/// `clusteringRequired`) and `updateColumnMappingMetadataAndResolveClusteringColumns`.
-pub(super) fn prepare_clustering_columns(
-    table_config: TableConfiguration,
-    logical_columns: &[ColumnName],
-) -> Result<PreparedClusteringColumns> {
-    let physical_columns = if logical_columns.is_empty() {
-        Vec::new()
-    } else {
-        resolve_physical_clustering_columns(
-            table_config.logical_schema_ref(),
-            logical_columns,
-            table_config.column_mapping_mode(),
-        )?
-    };
-    if table_config.is_feature_supported(&TableFeature::ClusteredTable) {
-        return Ok(PreparedClusteringColumns {
-            table_config,
-            added_clustering_feature: false,
-            physical_columns,
-        });
-    }
-    let mut reader_features = Vec::new();
-    let mut writer_features = Vec::new();
-    add_feature_to_lists(
-        TableFeature::ClusteredTable,
-        &mut reader_features,
-        &mut writer_features,
-    );
-    ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
-    reader_features.retain(|feature| !table_config.is_feature_supported(feature));
-    writer_features.retain(|feature| !table_config.is_feature_supported(feature));
-    let protocol = upgrade_protocol(&table_config, reader_features, writer_features)?;
-    let upgraded = TableConfiguration::try_new(
-        table_config.metadata().clone(),
-        protocol,
-        table_config.table_root().clone(),
-        table_config.version(),
-    )?;
-    upgraded.ensure_write_supported()?;
-    Ok(PreparedClusteringColumns {
-        table_config: upgraded,
-        added_clustering_feature: true,
-        physical_columns,
     })
 }
 
@@ -565,7 +507,7 @@ mod tests {
     ) -> Result<PreparedUpdateTableMetadata> {
         let (metadata, _) =
             evolve_metadata(read_config, vec![SchemaOperation::add_column(None, field)])?;
-        prepare_update_table_metadata(read_config, metadata, true)
+        prepare_update_table_metadata(read_config, metadata, true, false)
     }
 
     /// Returns the read metadata with `changes` applied: `Some` sets a key, `None` removes it.
@@ -730,7 +672,8 @@ mod tests {
         let read_config = create_test_table(schema, &[]);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, false, false).unwrap();
 
         let config = &prepared.table_config;
         assert!(prepared.should_emit_protocol);
@@ -792,7 +735,7 @@ mod tests {
         let read_config = create_test_table(test_schema_flat(), create_properties);
         let requested = with_configuration(&read_config, changes);
         assert_error_contains(
-            prepare_update_table_metadata(&read_config, requested, has_schema_changes),
+            prepare_update_table_metadata(&read_config, requested, has_schema_changes, false),
             expected,
         );
     }
@@ -888,7 +831,8 @@ mod tests {
             .unwrap();
 
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, false, false).unwrap();
 
         let config = &prepared.table_config;
         assert!(!prepared.should_emit_protocol);
@@ -913,7 +857,8 @@ mod tests {
     fn iceberg_compat_update_with_complete_nested_ids_keeps_schema() {
         let read_config = iceberg_compat_v2_table();
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, false, false).unwrap();
         assert_eq!(
             prepared.table_config.logical_schema(),
             read_config.logical_schema()
@@ -944,7 +889,7 @@ mod tests {
         .unwrap();
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         assert_error_contains(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_update_table_metadata(&read_config, requested, false, false),
             "Table features [deletionVectors] are incompatible with icebergCompatV2",
         );
     }
@@ -961,7 +906,7 @@ mod tests {
     ) {
         let read_config = iceberg_compat_v2_table();
         let requested = with_configuration(&read_config, changes);
-        let result = prepare_update_table_metadata(&read_config, requested, false);
+        let result = prepare_update_table_metadata(&read_config, requested, false, false);
         match expected_error {
             Some(expected) => assert_error_contains(result, expected),
             None => {
@@ -1015,11 +960,11 @@ mod tests {
         let prepared = match update {
             "property_added" => {
                 let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-                prepare_update_table_metadata(&read_config, requested, false)
+                prepare_update_table_metadata(&read_config, requested, false, false)
             }
             "property_removed" => {
                 let requested = with_configuration(&read_config, &[("app.owner", None)]);
-                prepare_update_table_metadata(&read_config, requested, false)
+                prepare_update_table_metadata(&read_config, requested, false, false)
             }
             "string_column_added" => add_column(
                 &read_config,
@@ -1053,7 +998,8 @@ mod tests {
         .unwrap();
 
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, false, false).unwrap();
 
         assert_eq!(
             prepared.table_config.logical_schema(),
@@ -1115,7 +1061,8 @@ mod tests {
         assert_eq!(read_config.protocol().min_writer_version(), 2);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_update_table_metadata(&read_config, requested, false, false).unwrap();
 
         assert!(prepared.should_emit_protocol);
         let protocol = prepared.table_config.protocol();
@@ -1168,7 +1115,7 @@ mod tests {
             .with_schema(Arc::new(schema))
             .unwrap();
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, true).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, true, false).unwrap();
 
         assert!(
             !prepared
@@ -1237,7 +1184,7 @@ mod tests {
         .unwrap();
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         assert_error_contains(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_update_table_metadata(&read_config, requested, false, false),
             "is reserved for internal use",
         );
     }

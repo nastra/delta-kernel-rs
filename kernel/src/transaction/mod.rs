@@ -319,7 +319,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     commit_timestamp: i64,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
-    // System-generated domain metadata produced by create-table transforms, e.g. clustering.
+    // System-generated domain metadata, e.g. the clustering domain written by CREATE TABLE or by
+    // an update that changes clustering columns.
     system_domain_metadata_additions: Vec<DomainMetadata>,
     // Row-tracking high-water mark explicitly provided by the caller.
     provided_row_tracking_high_water_mark: Option<i64>,
@@ -1091,10 +1092,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .map_err(KernelError::invalid_transaction_state)?;
         match (self.is_create_table(), &self.operation) {
             (true, CommitOperation::CreateTable) => Ok(()),
-            // A clustering change is the only system domain an update writes, and it may commit
-            // without a Metadata action.
+            // ALTER must commit at least one table-level action.
             (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
                 if !self.should_emit_metadata
+                    && !self.should_emit_protocol
                     && self.system_domain_metadata_additions.is_empty() =>
             {
                 Err(KernelError::invalid_transaction_state(

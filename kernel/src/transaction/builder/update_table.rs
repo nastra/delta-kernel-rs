@@ -7,11 +7,9 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
-use super::update_metadata::{
-    PreparedClusteringColumns, prepare_clustering_columns, prepare_update_table_metadata,
-};
+use super::update_metadata::prepare_update_table_metadata;
 use crate::actions::Metadata;
-use crate::clustering::create_clustering_domain_metadata;
+use crate::clustering::{create_clustering_domain_metadata, resolve_physical_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::StructField;
@@ -483,7 +481,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         read_version = read_snapshot.version(),
     );
 
-    let effective_table_config = read_snapshot.table_configuration().clone();
+    let mut effective_table_config = read_snapshot.table_configuration().clone();
 
     validate_iceberg_compat_if_needed(
         &effective_table_config,
@@ -532,48 +530,50 @@ fn try_new_update_table<MODE: ExecutionMode>(
         )
     };
     let has_property_removes = !properties_removed.is_empty();
-    let should_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
+    let mut should_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
     let metadata = if has_property_adds || has_property_removes {
         apply_table_property_changes(metadata, properties_added, properties_removed)
     } else {
         metadata
     };
-    let (effective_table_config, should_emit_protocol) = if should_emit_metadata {
-        let prepared =
-            prepare_update_table_metadata(&effective_table_config, metadata, has_schema_changes)?;
-        (prepared.table_config, prepared.should_emit_protocol)
-    } else {
-        (effective_table_config, false)
-    };
-    // Writes in this transaction collect statistics for the clustering columns it commits.
-    let (
-        effective_table_config,
-        should_emit_protocol,
-        system_domain_metadata_additions,
-        physical_clustering_columns,
-    ) = match clustering_columns {
+    let mut should_emit_protocol = false;
+    if should_emit_metadata || clustering_columns.is_some() {
+        let prepared = prepare_update_table_metadata(
+            &effective_table_config,
+            metadata,
+            has_schema_changes,
+            clustering_columns.is_some(),
+        )?;
+        // Preparation can rewrite metadata of a clustering-only change (for example IcebergCompat
+        // nested ids), and that rewrite must be committed.
+        should_emit_metadata |=
+            prepared.table_config.metadata() != effective_table_config.metadata();
+        effective_table_config = prepared.table_config;
+        should_emit_protocol = prepared.should_emit_protocol;
+    }
+    // Columns resolve against the final schema and column mapping mode. Unlike CREATE TABLE, an
+    // empty list is valid here and clears the clustering columns. Writes in this transaction
+    // collect statistics for the clustering columns it commits.
+    let mut system_domain_metadata_additions = Vec::new();
+    let physical_clustering_columns = match clustering_columns {
         Some(columns) => {
-            let PreparedClusteringColumns {
-                table_config,
-                added_clustering_feature,
-                physical_columns,
-            } = prepare_clustering_columns(effective_table_config, &columns)?;
-            (
-                table_config,
-                should_emit_protocol || added_clustering_feature,
-                vec![create_clustering_domain_metadata(&physical_columns)],
-                Some(physical_columns),
-            )
+            let physical_columns = if columns.is_empty() {
+                Vec::new()
+            } else {
+                resolve_physical_clustering_columns(
+                    effective_table_config.logical_schema_ref(),
+                    &columns,
+                    effective_table_config.column_mapping_mode(),
+                )?
+            };
+            system_domain_metadata_additions
+                .push(create_clustering_domain_metadata(&physical_columns));
+            Some(physical_columns)
         }
-        // `None` for an unclustered table.
-        None => (
-            effective_table_config,
-            should_emit_protocol,
-            Vec::new(),
-            read_snapshot
-                .reader()
-                .get_physical_clustering_columns(engine)?,
-        ),
+        // No clustering change: keep the snapshot's columns (None if unclustered).
+        None => read_snapshot
+            .reader()
+            .get_physical_clustering_columns(engine)?,
     };
 
     Ok(Transaction {
