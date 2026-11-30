@@ -26,10 +26,7 @@ pub(crate) fn schema_contains_variant_type(schema: &Schema) -> bool {
 pub(crate) fn validate_variant_type_feature_support(tc: &TableConfiguration) -> KernelResult<()> {
     // Both the reader and writer need to have either the VariantType or the VariantTypePreview
     // features.
-    let protocol = tc.protocol();
-    if !protocol.has_table_feature(&TableFeature::VariantType)
-        && !protocol.has_table_feature(&TableFeature::VariantTypePreview)
-    {
+    if !tc.is_feature_supported_in_any_form(&TableFeature::VariantType) {
         require!(
             !schema_contains_variant_type(&tc.logical_schema()),
             KernelError::unsupported(

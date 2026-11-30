@@ -21,23 +21,19 @@ use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::collation_utils::schema_has_collations;
-use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::validation::validate_schema;
-use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{
     DataType, SchemaRef, StructType, normalize_column_names_to_schema_casing,
     schema_contains_non_null_fields,
 };
-use crate::table_configuration::TableConfiguration;
+use crate::table_configuration::{MetadataWrite, TableConfiguration};
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
-    SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
+    ColumnMappingMode, SET_TABLE_FEATURE_SUPPORTED_PREFIX, SET_TABLE_FEATURE_SUPPORTED_VALUE,
+    TableFeature, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_metadata, auto_enable_property_driven_features,
     ensure_domain_metadata_dependency, find_max_column_id_in_schema,
     get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
-    validate_iceberg_compat_if_needed,
+    strip_stray_column_mapping_metadata,
 };
 use crate::table_properties::{
     APPEND_ONLY, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY, CHECKPOINT_WRITE_STATS_AS_JSON,
@@ -377,56 +373,6 @@ fn apply_data_layout(
                 partition_columns: Some(normalized),
             })
         }
-    }
-}
-
-/// Conditionally adds the `variantType` feature to the protocol when the schema contains Variant
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-fn maybe_enable_variant_type(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_variant_type(schema) {
-        add_feature_to_lists(
-            TableFeature::VariantType,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `fileType-preview` feature to the protocol when the schema contains File
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-///
-/// The stable `fileType` feature is deliberately not written: the protocol change is still only
-/// proposed, and a stable feature name is permanent once it is in a table's protocol.
-fn maybe_enable_file_type_preview(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_file_type(schema) {
-        add_feature_to_lists(
-            TableFeature::FileTypePreview,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `timestampNtz` feature to the protocol when the schema contains
-/// TimestampNTZ columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-fn maybe_enable_timestamp_ntz(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_contains_timestamp_ntz(schema) {
-        add_feature_to_lists(
-            TableFeature::TimestampWithoutTimezone,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Adds the stable collation feature for annotated schemas.
-fn maybe_enable_collations(schema: &SchemaRef, validated: &mut ValidatedTableProperties) {
-    if schema_has_collations(schema) {
-        add_feature_to_lists(
-            TableFeature::Collations,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
     }
 }
 
@@ -1066,6 +1012,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// - The data layout is invalid
     /// - Unsupported delta properties or feature flags are specified
     /// - The value of `delta.parquet.compression.codec` is not a recognized codec
+    /// - The resulting table configuration is not writable by Kernel or fails the IcebergCompat V2
+    ///   or V3 write checks
     /// - Connector commit information does not contain exactly one row
     /// - An application transaction identifier occurs more than once
     #[internal_api]
@@ -1142,10 +1090,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         )?;
 
         // Schema-driven auto-enablement: detect types or annotations that require a feature
-        maybe_enable_variant_type(&effective_schema, &mut validated);
-        maybe_enable_file_type_preview(&effective_schema, &mut validated);
-        maybe_enable_timestamp_ntz(&effective_schema, &mut validated);
-        maybe_enable_collations(&effective_schema, &mut validated);
+        add_schema_required_features(
+            &effective_schema,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
         maybe_enable_invariants(&effective_schema, &mut validated);
 
         // Property-driven auto-enablement: check enablement properties
@@ -1216,14 +1165,7 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    // Run the same checks as the write path so the created table is writable.
-    effective_table_config.ensure_write_supported()?;
+    effective_table_config.ensure_metadata_write_supported(MetadataWrite::CreateTable)?;
 
     let span = tracing::info_span!(
         "txn",
@@ -1265,7 +1207,8 @@ mod tests {
     use crate::metrics::MetricEvent;
     use crate::scan::data_skipping::stats_schema::StripFieldMetadataTransform;
     use crate::schema::{
-        ColumnMetadataKey, DataType, MetadataValue, StructField, schema, schema_ref, try_schema,
+        ArrayType, ColumnMetadataKey, DataType, MetadataValue, StructField, schema, schema_ref,
+        try_schema,
     };
     use crate::table_features::FeatureType;
     use crate::table_properties::{
@@ -1846,9 +1789,21 @@ mod tests {
         );
     }
 
+    fn collated_schema() -> SchemaRef {
+        Arc::new(StructType::new_unchecked([StructField::nullable(
+            "name",
+            DataType::STRING,
+        )
+        .with_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(serde_json::json!({ "name": "test.ASCII_CI" })),
+        )])]))
+    }
+
     #[rstest::rstest]
     #[case::variant_top_level(
         schema_ref! { not_null "id": INTEGER, nullable "v": (DataType::unshredded_variant()) },
+        &[TableFeature::VariantType],
         &[TableFeature::VariantType],
     )]
     #[case::variant_nested(
@@ -1857,9 +1812,11 @@ mod tests {
             nullable "nested": { nullable "inner_v": (DataType::unshredded_variant()) },
         },
         &[TableFeature::VariantType],
+        &[TableFeature::VariantType],
     )]
     #[case::ntz_top_level(
         schema_ref! { not_null "id": INTEGER, nullable "ts": TIMESTAMP_NTZ },
+        &[TableFeature::TimestampWithoutTimezone],
         &[TableFeature::TimestampWithoutTimezone],
     )]
     #[case::ntz_nested(
@@ -1867,6 +1824,7 @@ mod tests {
             not_null "id": INTEGER,
             nullable "nested": { nullable "inner_ts": TIMESTAMP_NTZ },
         },
+        &[TableFeature::TimestampWithoutTimezone],
         &[TableFeature::TimestampWithoutTimezone],
     )]
     #[case::both_variant_and_ntz(
@@ -1876,47 +1834,27 @@ mod tests {
             nullable "ts": TIMESTAMP_NTZ,
         },
         &[TableFeature::VariantType, TableFeature::TimestampWithoutTimezone],
+        &[TableFeature::VariantType, TableFeature::TimestampWithoutTimezone],
     )]
-    #[case::no_special_types(
-        test_schema(),
-        &[],
+    #[case::file_nested_in_array(
+        schema_ref! { nullable "a": (ArrayType::new(DataType::file_type(), true)) },
+        &[TableFeature::FileTypePreview],
+        &[TableFeature::FileTypePreview],
     )]
+    #[case::collated_string(collated_schema(), &[], &[TableFeature::Collations])]
+    #[case::no_special_types(test_schema(), &[], &[])]
     fn test_schema_driven_feature_auto_enablement(
         #[case] schema: SchemaRef,
-        #[case] expected_features: &[TableFeature],
+        #[case] expected_reader_features: &[TableFeature],
+        #[case] expected_writer_features: &[TableFeature],
     ) {
-        let mut validated = ValidatedTableProperties {
-            properties: HashMap::new(),
-            reader_features: vec![],
-            writer_features: vec![],
-        };
+        let mut reader_features = vec![];
+        let mut writer_features = vec![];
 
-        maybe_enable_variant_type(&schema, &mut validated);
-        maybe_enable_file_type_preview(&schema, &mut validated);
-        maybe_enable_timestamp_ntz(&schema, &mut validated);
+        add_schema_required_features(&schema, &mut reader_features, &mut writer_features);
 
-        for feature in expected_features {
-            assert!(
-                validated.reader_features.contains(feature),
-                "Expected {feature:?} in reader_features"
-            );
-            assert!(
-                validated.writer_features.contains(feature),
-                "Expected {feature:?} in writer_features"
-            );
-        }
-        assert_eq!(
-            validated.reader_features.len(),
-            expected_features.len(),
-            "Unexpected extra reader features: {:?}",
-            validated.reader_features
-        );
-        assert_eq!(
-            validated.writer_features.len(),
-            expected_features.len(),
-            "Unexpected extra writer features: {:?}",
-            validated.writer_features
-        );
+        assert_eq!(reader_features, expected_reader_features);
+        assert_eq!(writer_features, expected_writer_features);
     }
 
     #[rstest::rstest]

@@ -7,7 +7,8 @@ pub(crate) use column_mapping::get_any_level_column_physical_name;
 #[deprecated = "Enable internal-api and use TableConfiguration instead"]
 pub use column_mapping::validate_schema_column_mapping;
 pub(crate) use column_mapping::{
-    StaleAnnotationPolicy, column_mapping_mode, get_column_mapping_mode_from_properties,
+    StaleAnnotationPolicy, assign_column_mapping_to_existing_fields, assign_missing_nested_ids,
+    column_mapping_mode, get_column_mapping_mode_from_properties,
     physical_to_logical_column_name_and_type, schema_has_column_mapping_metadata,
     strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
     validate_and_extract_column_mapping_annotations, validate_column_mapping_id,
@@ -17,12 +18,13 @@ pub(crate) use column_mapping::{assign_column_mapping_metadata, find_max_column_
 use delta_kernel_derive::internal_api;
 #[cfg(feature = "geo-type-in-dev")]
 pub(crate) use geospatial::validate_geospatial_feature_support;
-pub(crate) use iceberg_compat::v2::V2_VALIDATOR;
-pub(crate) use iceberg_compat::v3::V3_VALIDATOR;
+pub(crate) use iceberg_compat::universal_format::validate_universal_format;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use iceberg_compat::v4::V4_VALIDATOR;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+pub(crate) use iceberg_compat::validate_iceberg_compat_if_needed;
 pub(crate) use iceberg_compat::{
-    IcebergCompatValidationContext, validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, iceberg_compat_features, validate_iceberg_compat,
 };
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,10 @@ pub(crate) use timestamp_ntz::{
 
 use crate::actions::Protocol;
 use crate::expressions::Scalar;
+use crate::schema::collation_utils::schema_has_collations;
 use crate::schema::derive_macro_utils::ToDataType;
+use crate::schema::file_utils::schema_contains_file_type;
+use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{DataType, Schema, schema_has_invariants};
 use crate::table_properties::TableProperties;
 use crate::utils::require;
@@ -885,6 +890,26 @@ impl TableFeature {
     #[cfg(test)]
     pub(crate) const EMPTY_LIST: Vec<TableFeature> = vec![];
 
+    /// Returns the other form of a feature that has both a preview and a stable name, or `None`
+    /// for features with a single name.
+    pub(crate) fn alternate_form(&self) -> Option<TableFeature> {
+        match self {
+            TableFeature::VariantType => Some(TableFeature::VariantTypePreview),
+            TableFeature::VariantTypePreview => Some(TableFeature::VariantType),
+            TableFeature::VariantShredding => Some(TableFeature::VariantShreddingPreview),
+            TableFeature::VariantShreddingPreview => Some(TableFeature::VariantShredding),
+            TableFeature::TypeWidening => Some(TableFeature::TypeWideningPreview),
+            TableFeature::TypeWideningPreview => Some(TableFeature::TypeWidening),
+            TableFeature::Collations => Some(TableFeature::CollationsPreview),
+            TableFeature::CollationsPreview => Some(TableFeature::Collations),
+            TableFeature::FileType => Some(TableFeature::FileTypePreview),
+            TableFeature::FileTypePreview => Some(TableFeature::FileType),
+            TableFeature::CatalogManaged => Some(TableFeature::CatalogOwnedPreview),
+            TableFeature::CatalogOwnedPreview => Some(TableFeature::CatalogManaged),
+            _ => None,
+        }
+    }
+
     pub(crate) fn feature_type(&self) -> FeatureType {
         match self {
             TableFeature::CatalogManaged
@@ -1042,6 +1067,39 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
+/// Returns `true` if a schema contains a given type or annotation.
+type SchemaPredicate = fn(&Schema) -> bool;
+
+/// Each schema predicate paired with the feature a schema that matches it requires. Nested
+/// structs, arrays, and maps count. The read-side checks are the `validate_*_feature_support`
+/// functions that `TableConfiguration::try_new` calls; a test keeps the two in sync.
+///
+/// The stable `fileType` feature is deliberately not written: the protocol change is still only
+/// proposed, and a stable feature name is permanent once it is in a table's protocol.
+const SCHEMA_REQUIRED_FEATURES: [(SchemaPredicate, TableFeature); 4] = [
+    (schema_contains_variant_type, TableFeature::VariantType),
+    (schema_contains_file_type, TableFeature::FileTypePreview),
+    (
+        schema_contains_timestamp_ntz,
+        TableFeature::TimestampWithoutTimezone,
+    ),
+    (schema_has_collations, TableFeature::Collations),
+];
+
+/// Adds to `reader_features` and `writer_features` every feature in [`SCHEMA_REQUIRED_FEATURES`]
+/// that `schema` requires.
+pub(crate) fn add_schema_required_features(
+    schema: &Schema,
+    reader_features: &mut Vec<TableFeature>,
+    writer_features: &mut Vec<TableFeature>,
+) {
+    for (is_required, feature) in SCHEMA_REQUIRED_FEATURES {
+        if is_required(schema) {
+            add_feature_to_lists(feature, reader_features, writer_features);
+        }
+    }
+}
+
 /// Add `feature` to the appropriate feature list(s) for its type, skipping duplicates.
 pub(crate) fn add_feature_to_lists(
     feature: TableFeature,
@@ -1174,8 +1232,60 @@ fn check_iceberg_native_v4_allowed_writer_features(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use strum::IntoEnumIterator as _;
 
     use super::*;
+
+    /// `TableConfiguration::try_new` requires every feature that `SCHEMA_REQUIRED_FEATURES`
+    /// derives, in either form, so derivation and the load-time checks agree.
+    #[rstest]
+    #[case::variant(crate::schema::DataType::unshredded_variant())]
+    #[case::file(crate::schema::DataType::file_type())]
+    #[case::timestamp_ntz(crate::schema::DataType::TIMESTAMP_NTZ)]
+    #[case::collated_string(crate::schema::DataType::STRING)]
+    fn try_new_requires_each_schema_required_feature(#[case] data_type: crate::schema::DataType) {
+        use crate::schema::{ColumnMetadataKey, MetadataValue, StructField, StructType};
+        use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
+
+        let mut field = StructField::nullable("c", data_type.clone());
+        if data_type == crate::schema::DataType::STRING {
+            field = field.with_metadata([(
+                ColumnMetadataKey::Collations.as_ref(),
+                MetadataValue::Other(serde_json::json!({ "c": "test.ASCII_CI" })),
+            )]);
+        }
+        // One case per entry: a new entry needs a new case.
+        assert_eq!(SCHEMA_REQUIRED_FEATURES.len(), 4);
+        let schema = StructType::new_unchecked([field]);
+        let mut required = SCHEMA_REQUIRED_FEATURES
+            .iter()
+            .filter(|(is_required, _)| is_required(&schema));
+        let (_, feature) = required.next().expect("the schema matches one entry");
+        assert!(required.next().is_none());
+
+        let config = |features: Vec<TableFeature>| {
+            MockTableConfigurationBuilder::new()
+                .with_schema(schema.clone())
+                .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+                .try_build()
+        };
+        assert!(config(vec![TableFeature::DomainMetadata]).is_err());
+        for form in std::iter::once(feature.clone()).chain(feature.alternate_form()) {
+            config(vec![form.clone(), TableFeature::DomainMetadata])
+                .unwrap_or_else(|err| panic!("{form}: {err}"));
+        }
+    }
+
+    #[test]
+    fn alternate_form_pairs_features_symmetrically() {
+        for feature in TableFeature::iter() {
+            if let Some(other) = feature.alternate_form() {
+                assert_ne!(other, feature);
+                assert_eq!(other.alternate_form().as_ref(), Some(&feature), "{feature}");
+                assert_eq!(other.feature_type(), feature.feature_type(), "{feature}");
+            }
+        }
+    }
 
     #[test]
     fn test_unknown_features() {
@@ -1333,8 +1443,6 @@ mod tests {
 
     #[test]
     fn test_roundtrip_table_features() {
-        use strum::IntoEnumIterator as _;
-
         for feature in TableFeature::iter() {
             let expected = match feature {
                 TableFeature::AppendOnly => "appendOnly",

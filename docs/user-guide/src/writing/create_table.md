@@ -339,6 +339,20 @@ indicates a transient error.
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
 
+**Table configuration:**
+- Kernel must support writing the resulting table, and it must pass the `icebergCompatV2` and
+  `icebergCompatV3` write checks when either is enabled.
+- `delta.universalFormat.enabledFormats` may list only `iceberg` and `hudi`. Listing `iceberg`
+  requires exactly one of `icebergCompatV2` and `icebergCompatV3` to be enabled, and the two can
+  never be enabled together while the property is set.
+- A configured materialized row-tracking column name must not equal a top-level column's name or
+  physical name, even when row tracking is disabled.
+- On IcebergCompat tables with column mapping, nested column-mapping ids are allocated like
+  field ids, so CREATE fails when a nested id would exceed the protocol's 32-bit
+  `delta.columnMapping.id` limit.
+
+For updates, see [Validation rules](./alter_table.md#validation-rules).
+
 **Data layout:**
 - Clustering columns (if specified) exist in the schema. Both top-level and nested paths
   are supported. Each leaf column must have a stats-eligible primitive type.

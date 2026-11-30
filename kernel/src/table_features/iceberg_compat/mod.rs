@@ -2,9 +2,11 @@
 //!
 //! Each `delta.enableIcebergCompatV{N}` version owns a submodule (currently
 //! [`v2`] and [`v3`]), and exposes a single
-//! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. Callers feed that
-//! constant and the validation context to [`validate_iceberg_compat_if_needed`].
+//! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. [`validate_iceberg_compat`] runs
+//! the V2 and V3 validators in a validation context; the dev-only V4 validator is fed to
+//! [`validate_iceberg_compat_if_needed`] directly.
 
+pub(crate) mod universal_format;
 pub(crate) mod v2;
 pub(crate) mod v3;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -40,14 +42,21 @@ type IcebergCompatCheckFn = fn(&TableConfiguration) -> KernelResult<()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IcebergCompatValidationContext {
+    /// Loading a table configuration. Runs only the `always` checks.
     TableConfiguration,
+    /// CREATE TABLE's final configuration, and the read snapshot of every update-table
+    /// transaction, data-only writes included. Runs the write checks.
     Write,
+    /// A write that commits Metadata to an existing table. Runs the write checks and the
+    /// update-only checks.
+    MetadataUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IcebergCompatCheckMode {
     Always,
     WriteOnly,
+    MetadataUpdateOnly,
 }
 
 /// A single invariant that must hold when an icebergCompat version is enabled.
@@ -71,9 +80,23 @@ impl IcebergCompatCheck {
         }
     }
 
+    /// Runs only when a transaction commits Metadata to an existing table.
+    pub(super) const fn metadata_update_only(check: IcebergCompatCheckFn) -> Self {
+        Self {
+            mode: IcebergCompatCheckMode::MetadataUpdateOnly,
+            check,
+        }
+    }
+
     fn runs_in(&self, context: IcebergCompatValidationContext) -> bool {
-        self.mode == IcebergCompatCheckMode::Always
-            || context == IcebergCompatValidationContext::Write
+        use IcebergCompatValidationContext as Context;
+        match self.mode {
+            IcebergCompatCheckMode::Always => true,
+            IcebergCompatCheckMode::WriteOnly => {
+                matches!(context, Context::Write | Context::MetadataUpdate)
+            }
+            IcebergCompatCheckMode::MetadataUpdateOnly => context == Context::MetadataUpdate,
+        }
     }
 }
 
@@ -82,6 +105,29 @@ impl IcebergCompatCheck {
 pub(crate) struct IcebergCompatValidator {
     pub(super) version: IcebergCompatVersion,
     pub(super) checks: &'static [IcebergCompatCheck],
+}
+
+/// The IcebergCompat versions that [`validate_iceberg_compat`] validates and that
+/// [`iceberg_compat_features`] lists.
+const ICEBERG_COMPAT_VALIDATORS: [&IcebergCompatValidator; 2] =
+    [&v2::V2_VALIDATOR, &v3::V3_VALIDATOR];
+
+/// The features of the IcebergCompat versions in [`ICEBERG_COMPAT_VALIDATORS`].
+pub(crate) fn iceberg_compat_features() -> impl Iterator<Item = TableFeature> {
+    ICEBERG_COMPAT_VALIDATORS
+        .into_iter()
+        .map(|validator| validator.version.as_table_feature())
+}
+
+/// Runs the checks of every enabled IcebergCompat version in [`ICEBERG_COMPAT_VALIDATORS`] that
+/// apply in `context`.
+pub(crate) fn validate_iceberg_compat(
+    tc: &TableConfiguration,
+    context: IcebergCompatValidationContext,
+) -> KernelResult<()> {
+    ICEBERG_COMPAT_VALIDATORS
+        .into_iter()
+        .try_for_each(|validator| validate_iceberg_compat_if_needed(tc, validator, context))
 }
 
 pub(crate) fn validate_iceberg_compat_if_needed(
@@ -327,6 +373,31 @@ mod tests {
 
     use super::*;
     use crate::schema::{ArrayType, MetadataValue, PrimitiveType, StructType, schema};
+
+    fn no_op_check(_: &TableConfiguration) -> KernelResult<()> {
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::always(IcebergCompatCheck::always(no_op_check), [true, true, true])]
+    #[case::write_only(IcebergCompatCheck::write_only(no_op_check), [false, true, true])]
+    #[case::metadata_update_only(
+        IcebergCompatCheck::metadata_update_only(no_op_check),
+        [false, false, true]
+    )]
+    fn check_runs_in_expected_contexts(
+        #[case] check: IcebergCompatCheck,
+        #[case] expected: [bool; 3],
+    ) {
+        let contexts = [
+            IcebergCompatValidationContext::TableConfiguration,
+            IcebergCompatValidationContext::Write,
+            IcebergCompatValidationContext::MetadataUpdate,
+        ];
+        for (context, expected) in contexts.into_iter().zip(expected) {
+            assert_eq!(check.runs_in(context), expected, "{context:?}");
+        }
+    }
 
     // === LegacyNestedIdsVisitor: parquet.field.nested.ids detection ===
 

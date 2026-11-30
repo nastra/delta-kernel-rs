@@ -31,20 +31,23 @@ use crate::schema::{
     ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, SchemaRef, StructField, StructType,
     is_null_count_only_file_sub_field, schema_has_invariants, validate_column_defaults_metadata,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::table_features::V4_VALIDATOR;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
     ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType,
     IcebergCompatValidationContext, KernelSupport, LEGACY_WRITER_FEATURES,
     MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
-    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    check_reader_version_range, column_mapping_mode, extract_enabled_reader_features,
-    get_any_level_column_physical_name, validate_iceberg_compat_if_needed,
-    validate_timestamp_ntz_feature_support,
+    TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, check_reader_version_range,
+    column_mapping_mode, extract_enabled_reader_features, get_any_level_column_physical_name,
+    iceberg_compat_features, validate_iceberg_compat, validate_timestamp_ntz_feature_support,
+    validate_universal_format,
 };
-use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::{V4_VALIDATOR, validate_iceberg_compat_if_needed};
+use crate::table_properties::{
+    COLUMN_MAPPING_MODE, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+    MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties,
+};
 use crate::transforms::SchemaTransform as _;
 use crate::utils::require;
 use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version};
@@ -300,6 +303,14 @@ fn validate_partition_columns(metadata: &Metadata, logical_schema: &StructType) 
     Ok(())
 }
 
+/// The kind of transaction that commits Metadata, for
+/// [`TableConfiguration::ensure_metadata_write_supported`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataWrite {
+    CreateTable,
+    UpdateTable,
+}
+
 /// Holds all the configuration for a table at a specific version. This includes the supported
 /// reader and writer features, table properties, schema, version, and table root. This can be used
 /// to check whether a table supports a feature or has it enabled. For example, deletion vector
@@ -456,14 +467,8 @@ impl TableConfiguration {
         // Reject tables with geo-typed columns that don't declare the `geospatial` feature.
         #[cfg(feature = "geo-type-in-dev")]
         validate_geospatial_feature_support(&table_config)?;
-        validate_iceberg_compat_if_needed(
+        validate_iceberg_compat(
             &table_config,
-            &V2_VALIDATOR,
-            IcebergCompatValidationContext::TableConfiguration,
-        )?;
-        validate_iceberg_compat_if_needed(
-            &table_config,
-            &V3_VALIDATOR,
             IcebergCompatValidationContext::TableConfiguration,
         )?;
         #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -914,10 +919,7 @@ impl TableConfiguration {
 
     /// Returns whether the protocol declares stable or preview collation support.
     pub(crate) fn has_collations_feature(&self) -> bool {
-        self.protocol.has_table_feature(&TableFeature::Collations)
-            || self
-                .protocol
-                .has_table_feature(&TableFeature::CollationsPreview)
+        self.is_feature_supported_in_any_form(&TableFeature::Collations)
     }
 
     /// Returns `true` if the schema has generation expressions.
@@ -1005,8 +1007,7 @@ impl TableConfiguration {
     /// table feature).
     #[internal_api]
     pub(crate) fn is_catalog_managed(&self) -> bool {
-        self.is_feature_supported(&TableFeature::CatalogManaged)
-            || self.is_feature_supported(&TableFeature::CatalogOwnedPreview)
+        self.is_feature_supported_in_any_form(&TableFeature::CatalogManaged)
     }
 
     /// The [`ColumnMappingMode`] for this table at this version.
@@ -1176,6 +1177,67 @@ impl TableConfiguration {
         }
     }
 
+    /// Returns this table's protocol with `new_reader_features` and `new_writer_features` added,
+    /// retaining every feature the protocol already supports, including features implied by legacy
+    /// versions.
+    ///
+    /// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless
+    /// `new_reader_features` is non-empty, which moves it to version 3 with explicit reader
+    /// features; a reader version 3 protocol keeps its explicit reader features. The new features
+    /// must not already be supported.
+    pub(crate) fn protocol_with_features_added(
+        &self,
+        new_reader_features: Vec<TableFeature>,
+        new_writer_features: Vec<TableFeature>,
+    ) -> KernelResult<Protocol> {
+        let protocol = &self.protocol;
+        let mut writer_features = match protocol.writer_features() {
+            Some(features) => features.to_vec(),
+            // A legacy writer version implies reader-writer features, such as `columnMapping` on
+            // writer 5, that also need a matching reader version, so keep only supported ones.
+            None => self
+                .get_enabled_writer_features()
+                .into_iter()
+                .filter(|feature| self.is_feature_supported(feature))
+                .collect(),
+        };
+        writer_features.extend(new_writer_features);
+        let reader_features = (protocol.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
+            || !new_reader_features.is_empty())
+        .then(|| {
+            // A legacy reader version implies reader features that need a matching writer
+            // version, such as `columnMapping` on reader 2 with writer 2, so keep only supported
+            // ones. On reader version 3 the filter keeps every listed feature.
+            let mut features: Vec<_> = self
+                .get_enabled_reader_features()
+                .into_iter()
+                .filter(|feature| self.is_feature_supported(feature))
+                .collect();
+            features.extend(new_reader_features);
+            // Every reader-writer feature must also be a reader feature. This also repairs tables
+            // that an older delta-spark wrote with `columnMapping` only in `writerFeatures`.
+            for feature in &writer_features {
+                if feature.feature_type() == FeatureType::ReaderWriter
+                    && !features.contains(feature)
+                {
+                    features.push(feature.clone());
+                }
+            }
+            features
+        });
+        let min_reader_version = if reader_features.is_some() {
+            TABLE_FEATURES_MIN_READER_VERSION
+        } else {
+            protocol.min_reader_version()
+        };
+        Protocol::try_new(
+            min_reader_version,
+            TABLE_FEATURES_MIN_WRITER_VERSION,
+            reader_features,
+            Some(writer_features),
+        )
+    }
+
     /// Returns `Ok` if the kernel supports the given operation on this table. This checks that
     /// the protocol's features are all supported for the requested operation type.
     ///
@@ -1264,6 +1326,53 @@ impl TableConfiguration {
         Ok(())
     }
 
+    /// Checks a configuration that a transaction commits as Metadata, running the IcebergCompat
+    /// checks that apply to `write`.
+    pub(crate) fn ensure_metadata_write_supported(&self, write: MetadataWrite) -> Result<()> {
+        self.ensure_write_supported()?;
+        let context = match write {
+            MetadataWrite::CreateTable => IcebergCompatValidationContext::Write,
+            MetadataWrite::UpdateTable => IcebergCompatValidationContext::MetadataUpdate,
+        };
+        validate_iceberg_compat(self, context)?;
+        validate_universal_format(self)?;
+        self.validate_row_tracking_column_names()?;
+        Ok(())
+    }
+
+    /// Requires materialized row-tracking column names when row tracking is enabled, and rejects
+    /// configured names that equal a top-level logical or physical column name, whether or not row
+    /// tracking is enabled.
+    fn validate_row_tracking_column_names(&self) -> KernelResult<()> {
+        let configuration = self.metadata().configuration();
+        let row_tracking_enabled = self.table_properties().enable_row_tracking == Some(true);
+        let schema = self.logical_schema();
+        for key in [
+            MATERIALIZED_ROW_ID_COLUMN_NAME,
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+        ] {
+            let Some(name) = configuration.get(key) else {
+                if row_tracking_enabled {
+                    return Err(KernelError::generic(format!(
+                        "Row tracking is enabled but the materialized column name `{key}` is missing."
+                    )));
+                }
+                continue;
+            };
+            // Other writers resolve a physical-name annotation left over on a table with column
+            // mapping disabled too, so the annotation is resolved as in `name` mode.
+            let conflicts = |field: &StructField| {
+                field.name() == name || field.physical_name(ColumnMappingMode::Name) == name
+            };
+            if schema.fields().any(conflicts) {
+                return Err(KernelError::generic(format!(
+                    "Cannot use column name '{name}' because it is reserved for internal use"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns information about in-commit timestamp enablement state.
     ///
     /// Returns an error if only one of the enablement properties is present, as this indicates
@@ -1340,6 +1449,15 @@ impl TableConfiguration {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if the protocol supports `feature` or the other form of a feature that has
+    /// both a preview and a stable name (see [`TableFeature::alternate_form`]).
+    pub(crate) fn is_feature_supported_in_any_form(&self, feature: &TableFeature) -> bool {
+        self.is_feature_supported(feature)
+            || feature
+                .alternate_form()
+                .is_some_and(|other| self.is_feature_supported(&other))
+    }
+
     /// Helper method to check if a feature is supported.
     /// This checks protocol versions and feature lists but does NOT check enablement properties.
     #[internal_api]
@@ -1406,11 +1524,17 @@ impl TableConfiguration {
         }
     }
 
+    /// The IcebergCompat features enabled on this table.
+    pub(crate) fn enabled_iceberg_compat_features(
+        &self,
+    ) -> impl Iterator<Item = TableFeature> + '_ {
+        iceberg_compat_features().filter(|feature| self.is_feature_enabled(feature))
+    }
+
     /// Returns true when the table requires every AddFile to carry a non-null
     /// `stats.numRecords`.
     pub(crate) fn requires_stats_num_records(&self) -> bool {
-        self.is_feature_enabled(&TableFeature::IcebergCompatV2)
-            || self.is_feature_enabled(&TableFeature::IcebergCompatV3)
+        self.enabled_iceberg_compat_features().next().is_some()
     }
 
     pub(crate) fn validate_feature_support_for_remove(&self) -> KernelResult<()> {
@@ -4541,5 +4665,46 @@ mod test {
         } else {
             assert!(result.is_ok(), "expected Ok, got {result:?}");
         }
+    }
+
+    #[rstest]
+    #[case::reader_1_writer_5((1, 5), false)]
+    #[case::reader_1_writer_6((1, 6), false)]
+    #[case::reader_2_writer_5((2, 5), true)]
+    #[case::reader_2_writer_6((2, 6), true)]
+    fn protocol_with_features_added_keeps_only_supported_implied_features(
+        #[case] (reader_version, writer_version): (i32, i32),
+        #[case] column_mapping_supported: bool,
+    ) {
+        let (_engine, snapshot, _tempdir) =
+            crate::unit_test_utils::load_test_table("table-without-dv-small").unwrap();
+        let protocol = Protocol::try_new_legacy(reader_version, writer_version).unwrap();
+        let config = TableConfiguration::try_new_from(
+            snapshot.table_configuration(),
+            None,
+            Some(protocol),
+            snapshot.version(),
+        )
+        .unwrap();
+        let column_mapping = TableFeature::ColumnMapping;
+
+        // A reader-writer feature moves the protocol to reader version 3.
+        let ntz = TableFeature::TimestampWithoutTimezone;
+        let upgraded = config
+            .protocol_with_features_added(vec![ntz.clone()], vec![ntz])
+            .unwrap();
+        assert_eq!(upgraded.min_reader_version(), 3);
+        assert_eq!(upgraded.min_writer_version(), 7);
+        let has = |features: Option<&[TableFeature]>| features.unwrap().contains(&column_mapping);
+        assert_eq!(has(upgraded.writer_features()), column_mapping_supported);
+        assert_eq!(has(upgraded.reader_features()), column_mapping_supported);
+
+        // A writer-only feature keeps the legacy reader version.
+        let upgraded = config
+            .protocol_with_features_added(vec![], vec![TableFeature::DomainMetadata])
+            .unwrap();
+        assert_eq!(upgraded.min_reader_version(), reader_version);
+        assert_eq!(upgraded.reader_features(), None);
+        assert_eq!(has(upgraded.writer_features()), column_mapping_supported);
     }
 }

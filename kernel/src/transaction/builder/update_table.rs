@@ -7,20 +7,21 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
+use super::update_metadata::prepare_update_table_metadata;
+use crate::actions::Metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::StructField;
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
-    validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, Operation, TableFeature, validate_iceberg_compat,
 };
 use crate::table_properties::{
     DELTA_PROPERTY_PREFIX, is_delta_property_key, validate_and_normalize_property_for_update,
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
-use crate::transaction::schema_evolution::{SchemaOperation, evolve_table_config};
+use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
@@ -49,6 +50,18 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// In both workflows, configure schema operations and property updates before `build()`, which
 /// validates and applies them. For schema evolution, stage data-file changes on the returned
 /// [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
+///
+/// When the evolved schema needs a table feature that the protocol lacks, such as `timestampNtz`
+/// for a `TIMESTAMP_NTZ` column, `build()` adds the feature and the transaction also commits a
+/// Protocol action. Every feature the table already supports is kept. Unlike CREATE TABLE, an
+/// update does not add the `invariants` feature for non-null fields nested in an added column:
+/// deriving it from nullability would also upgrade the protocol of existing tables on
+/// property-only updates.
+///
+/// Whenever the transaction emits Metadata, `build()` validates the whole resulting table
+/// configuration, so any schema or property change can fail on existing table state it does not
+/// touch. On column-mapped IcebergCompat tables, `build()` also assigns missing nested
+/// column-mapping ids and updates `delta.columnMapping.maxColumnId`.
 ///
 /// Set `data_change` when constructing the builder: `true` for logical data changes, or `false`
 /// for metadata-only changes and data-preserving rewrites. `ALTER TABLE` requires `false` and at
@@ -225,8 +238,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Adds a nullable top-level column to the table schema.
     ///
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
-    /// must be nullable because existing data files do not contain it. On column-mapping tables,
-    /// Kernel assigns or preserves column-mapping IDs and physical names.
+    /// must be nullable because existing data files do not contain it. Its name must not equal a
+    /// configured materialized row-tracking column name. On column-mapping tables, Kernel assigns
+    /// or preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column(mut self, field: StructField) -> Self {
@@ -239,7 +253,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Adds a nullable field under `parent` in the table schema.
     ///
-    /// An empty `parent` targets the root schema. Path segments may traverse nested structs, array
+    /// An empty `parent` targets the root schema. At the root, the name must not equal a configured
+    /// materialized row-tracking column name. Path segments may traverse nested structs, array
     /// elements, map keys, and map values, but the resolved parent must be a struct. The field must
     /// be nullable, must not be a metadata column, and must not collide case-insensitively with a
     /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
@@ -300,6 +315,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Returns an error for:
     /// - Invalid operation intent, including incompatible blind-append, schema, or property intent.
     /// - Unsupported table writes, schema evolution, property updates, or CDF validation failures.
+    /// - A resulting table configuration that Kernel cannot write, including when only properties
+    ///   change: for example, row tracking enabled without materialized column names, invalid
+    ///   UniForm settings, or `icebergCompatV2` with `deletionVectors` supported.
     /// - Conflicting application ids or domain metadata, or reserved or unsupported domains.
     /// - Connector commit information that does not contain exactly one row.
     ///
@@ -422,8 +440,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
     // formulas.
 
     // TODO(#3240): Validate that delta.enableRowTracking=true has the required protocol support
-    // and materialized column-name properties. Materialized names must be distinct and must not
-    // collide with physical data columns.
+    // and that the two materialized row-tracking column names are distinct.
 
     // Read clustering columns from snapshot (returns None if clustering not enabled)
     let clustering_columns = read_snapshot
@@ -440,23 +457,16 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let effective_table_config = read_snapshot.table_configuration().clone();
 
-    validate_iceberg_compat_if_needed(
+    validate_iceberg_compat(
         &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V3_VALIDATOR,
         IcebergCompatValidationContext::Write,
     )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_schema_changes = schema_changes.is_some();
-    let effective_table_config = match schema_changes {
-        Some(changes) => apply_schema_changes(effective_table_config, changes)?,
-        None => effective_table_config,
+    let metadata = match schema_changes {
+        Some(changes) => apply_schema_changes(&effective_table_config, changes)?,
+        None => effective_table_config.metadata().clone(),
     };
     let properties_added = if properties_added.is_empty() {
         HashMap::new()
@@ -488,15 +498,23 @@ fn try_new_update_table<MODE: ExecutionMode>(
     };
     let has_property_removes = !properties_removed.is_empty();
     let should_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
-    let effective_table_config = if has_property_adds || has_property_removes {
-        apply_table_property_changes(effective_table_config, properties_added, properties_removed)?
+    let metadata = if has_property_adds || has_property_removes {
+        apply_table_property_changes(metadata, properties_added, properties_removed)
     } else {
-        effective_table_config
+        metadata
+    };
+    let (effective_table_config, should_emit_protocol) = if should_emit_metadata {
+        let prepared =
+            prepare_update_table_metadata(&effective_table_config, metadata, has_schema_changes)?;
+        (prepared.table_config, prepared.should_emit_protocol)
+    } else {
+        (effective_table_config, false)
     };
 
     Ok(Transaction {
         read_snapshot_opt: Some(read_snapshot),
         should_emit_metadata,
+        should_emit_protocol,
         user_domain_removals: domain_metadata_removals,
         is_blind_append,
         physical_clustering_columns: clustering_columns,
@@ -511,14 +529,14 @@ fn try_new_update_table<MODE: ExecutionMode>(
     })
 }
 
+/// Applies `changes` to the schema of `table_config` and returns the evolved metadata. The result
+/// is validated by [`prepare_update_table_metadata`], which first derives the protocol features the
+/// evolved schema requires.
 fn apply_schema_changes(
-    table_config: TableConfiguration,
+    table_config: &TableConfiguration,
     changes: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
-    let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
-        .into_iter()
-        .find(|feature| table_config.is_feature_enabled(feature));
-    if let Some(feature) = unsupported_iceberg_compat {
+) -> Result<Metadata> {
+    if let Some(feature) = table_config.enabled_iceberg_compat_features().next() {
         return Err(Error::Kernel(KernelError::unsupported(format!(
             "Schema changes are not yet supported on tables with {feature} enabled"
         ))));
@@ -536,7 +554,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    evolve_table_config(&table_config, changes)
+    evolve_metadata(table_config, changes).map_err(Into::into)
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.
@@ -572,21 +590,20 @@ fn filter_absent_property_removals(
 /// Callers must validate/canonicalize adds and filter no-ops first. Adds and removes must not
 /// overlap.
 fn apply_table_property_changes(
-    table_config: TableConfiguration,
+    metadata: Metadata,
     properties_added: HashMap<String, String>,
     properties_removed: HashSet<String>,
-) -> Result<TableConfiguration> {
+) -> Metadata {
     let metadata = properties_added
         .into_iter()
-        .fold(table_config.metadata().clone(), |metadata, (key, value)| {
+        .fold(metadata, |metadata, (key, value)| {
             metadata.with_configuration_entry(key, value)
         });
-    let metadata = if properties_removed.is_empty() {
+    if properties_removed.is_empty() {
         metadata
     } else {
         metadata.with_configuration_keys_unset(properties_removed)
-    };
-    TableConfiguration::try_new_with_schema(&table_config, metadata, table_config.logical_schema())
+    }
 }
 
 fn validate_and_canonicalize_properties_added(
@@ -650,6 +667,7 @@ mod tests {
     use rstest::rstest;
     use rstest_reuse::{apply, template};
     use tempfile::TempDir;
+    use test_utils::assert_result_error_with_message;
 
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
@@ -664,7 +682,9 @@ mod tests {
     use crate::schema::{DataType, StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
-    use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3};
+    use crate::table_properties::{
+        ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    };
     use crate::transaction::create_table::create_table;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
@@ -1066,6 +1086,34 @@ mod tests {
                 .contains("Conflicting spellings of table property"),
             "error={error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn final_configuration_violation_is_rejected_at_build_and_commits_nothing() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([("delta.enableRowTracking", "true")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+        let reserved_name = snapshot
+            .table_configuration()
+            .metadata()
+            .configuration()
+            .get(MATERIALIZED_ROW_ID_COLUMN_NAME)
+            .unwrap()
+            .clone();
+
+        let result = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .add_column(StructField::nullable(reserved_name, DataType::LONG))
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+
+        assert_result_error_with_message(result, "is reserved for internal use");
+        let reloaded = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
+        assert_eq!(reloaded.version(), snapshot.version());
         Ok(())
     }
 
