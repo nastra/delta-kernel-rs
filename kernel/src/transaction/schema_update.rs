@@ -427,34 +427,50 @@ fn validate_partition_columns_unchanged(
 }
 
 /// Rejects dropping or renaming a column listed in `delta.dataSkippingStatsColumns`.
+///
+/// Kernel's stats collection resolves entries by exact name, while Delta Spark resolves them
+/// case-insensitively. An entry protects every column it resolves to either way, so neither
+/// engine loses the stats column or is left with an entry that names no column.
 fn validate_stats_columns_unchanged(
     columns: &[ColumnName],
     current_schema: &StructType,
     schema: &StructType,
 ) -> KernelResult<()> {
     for column in columns {
-        let Some(ids) = column_mapping_ids_at_path(current_schema, column) else {
-            continue;
-        };
-        require!(
-            column_mapping_ids_at_path(schema, column).as_ref() == Some(&ids),
-            KernelError::schema(format!(
-                "Cannot drop or rename column '{column}': it is listed in \
-                 delta.dataSkippingStatsColumns"
-            ))
-        );
+        for exact in [true, false] {
+            let Some(ids) = column_mapping_ids_at_path(current_schema, column, exact) else {
+                continue;
+            };
+            require!(
+                column_mapping_ids_at_path(schema, column, exact).as_ref() == Some(&ids),
+                KernelError::schema(format!(
+                    "Cannot drop or rename column '{column}': it is listed in \
+                     delta.dataSkippingStatsColumns"
+                ))
+            );
+        }
     }
     Ok(())
 }
 
 /// Returns the column-mapping IDs of the struct fields along `path`, or `None` if the path does
-/// not resolve. Names match exactly, as in stats collection, so a case-only rename of a listed
-/// column changes the result.
-fn column_mapping_ids_at_path(schema: &StructType, path: &ColumnName) -> Option<Vec<i64>> {
+/// not resolve. Names match exactly if `exact` is set, and case-insensitively otherwise.
+fn column_mapping_ids_at_path(
+    schema: &StructType,
+    path: &ColumnName,
+    exact: bool,
+) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
     let mut current = Some(schema);
     for segment in path.path() {
-        let field = current?.field(segment)?;
+        let fields = current?;
+        let field = if exact {
+            fields.field(segment)?
+        } else {
+            fields
+                .fields()
+                .find(|field| field.name().eq_ignore_ascii_case(segment))?
+        };
         ids.push(field.column_mapping_id()?);
         current = match field.data_type() {
             DataType::Struct(struct_type) => Some(struct_type),

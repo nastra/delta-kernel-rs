@@ -967,6 +967,24 @@ fn with_address_fields(
     |s: &StructType| vec![field(s, "id"), field(s, "name").with_name("Name"), field(s, "zip")],
     Some("name")
 )]
+#[case::drop_column_listed_in_another_case(
+    flat_schema(),
+    "id,NAME",
+    |s: &StructType| vec![field(s, "id"), field(s, "zip")],
+    Some("NAME")
+)]
+#[case::rename_column_listed_in_another_case(
+    flat_schema(),
+    "id,NAME",
+    |s: &StructType| vec![field(s, "id"), field(s, "name").with_name("label"), field(s, "zip")],
+    Some("NAME")
+)]
+#[case::rename_to_the_listed_spelling(
+    flat_schema(),
+    "id,NAME",
+    |s: &StructType| vec![field(s, "id"), field(s, "name").with_name("NAME"), field(s, "zip")],
+    None
+)]
 #[case::rename_nested_parent(
     nested_schema(),
     "address.city",
