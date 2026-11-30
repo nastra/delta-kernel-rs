@@ -376,8 +376,11 @@ async fn updated_schema_drop_keeps_max_column_id() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[rstest]
 #[tokio::test]
-async fn updated_schema_rejects_reusing_a_dropped_column_mapping_id() -> delta_kernel::Result<()> {
+async fn updated_schema_rejects_reusing_a_dropped_column_mapping_id(
+    #[values(false, true)] nested: bool,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema(), &[])?;
     let old_schema = snapshot.schema();
     let zip_id = field(&old_schema, "zip").column_mapping_id().unwrap();
@@ -394,12 +397,15 @@ async fn updated_schema_rejects_reusing_a_dropped_column_mapping_id() -> delta_k
             MetadataValue::String("col-reused".into()),
         ),
     ]);
-    let mut fields: Vec<_> = dropped.schema().fields().cloned().collect();
-    fields.push(reused);
+    let added = if nested {
+        StructField::nullable("wrapper", with_fields([reused]))
+    } else {
+        reused
+    };
     assert_update_rejected(
         &dropped,
         engine.as_ref(),
-        with_fields(fields),
+        with_fields(appended(&dropped.schema(), added)),
         "does not belong to an existing field",
     );
     Ok(())
