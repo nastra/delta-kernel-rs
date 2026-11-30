@@ -3890,6 +3890,31 @@ mod tests {
         Ok(())
     }
 
+    /// Calls `f` with an [`FfiColumnNameArray`] that borrows `paths`. An empty array is passed with
+    /// a null pointer, as the FFI slice contract allows.
+    fn with_ffi_column_names<R>(paths: &[Vec<&str>], f: impl FnOnce(FfiColumnNameArray) -> R) -> R {
+        let slices: Vec<Vec<KernelStringSlice>> = paths
+            .iter()
+            .map(|path| path.iter().map(|segment| ffi_str(segment)).collect())
+            .collect();
+        let names: Vec<FfiColumnName> = slices
+            .iter()
+            .map(|path| FfiColumnName {
+                path: if path.is_empty() {
+                    FfiStringArray::empty()
+                } else {
+                    unsafe { FfiStringArray::new_unsafe(path) }
+                },
+            })
+            .collect();
+        let names = if names.is_empty() {
+            FfiColumnNameArray::empty()
+        } else {
+            unsafe { FfiColumnNameArray::new_unsafe(&names) }
+        };
+        f(names)
+    }
+
     #[rstest]
     #[case::no_columns(vec![], "Clustering requires at least one column")]
     #[case::empty_path(vec![vec![]], "Column path cannot be empty")]
@@ -3925,31 +3950,14 @@ mod tests {
             nullable "parent": { nullable "child": STRING },
         };
         let builder = create_table(&table_url, schema, "test-engine/1.0", false);
-        let paths: Vec<Vec<_>> = paths
-            .iter()
-            .map(|path| path.iter().map(|part| ffi_str(part)).collect())
-            .collect();
-        let columns: Vec<_> = paths
-            .iter()
-            .map(|path| FfiColumnName {
-                path: if path.is_empty() {
-                    FfiStringArray::empty()
-                } else {
-                    unsafe { FfiStringArray::new_unsafe(path) }
-                },
+        let builder = with_ffi_column_names(&paths, |columns| {
+            ok_or_panic(unsafe {
+                create_table_txn_builder_with_clustering_columns(
+                    Box::new(builder).into(),
+                    columns,
+                    engine.shallow_copy(),
+                )
             })
-            .collect();
-        let columns = if columns.is_empty() {
-            FfiColumnNameArray::empty()
-        } else {
-            unsafe { FfiColumnNameArray::new_unsafe(&columns) }
-        };
-        let builder = ok_or_panic(unsafe {
-            create_table_txn_builder_with_clustering_columns(
-                Box::new(builder).into(),
-                columns,
-                engine.shallow_copy(),
-            )
         });
         let result = unsafe { create_table_txn_builder_build(builder, engine.shallow_copy()) };
         assert_extern_result_error_contains(result, FFIKernelError::GenericError, expected_message);
@@ -4557,8 +4565,46 @@ mod tests {
         Ok(())
     }
 
-    /// Applies `columns` (or skips the setter when `None`) in an ALTER TABLE through FFI and
-    /// returns the reloaded snapshot.
+    /// Starts an ALTER TABLE through FFI that adds the column `added` and, when `columns` is
+    /// `Some`, sets the clustering columns. Adding the column keeps the ALTER non-empty when the
+    /// setter is skipped.
+    fn alter_clustering_builder_via_ffi(
+        snapshot: &Handle<SharedSnapshot>,
+        engine: &Handle<SharedExternEngine>,
+        columns: Option<Vec<Vec<&str>>>,
+    ) -> Handle<ExclusiveUpdateTableTransactionBuilder> {
+        let builder = ok_or_panic(unsafe {
+            new_update_table_txn_builder(
+                snapshot.shallow_copy(),
+                KernelUpdateTableOperation::AlterTable,
+                ffi_str("test-engine/1.0"),
+                false,
+                engine.shallow_copy(),
+            )
+        });
+        let fields = vec![StructField::nullable("added", DataType::LONG)];
+        let field = EngineSchema {
+            schema: &fields as *const Vec<StructField> as *mut c_void,
+            visitor: visit_test_schema,
+        };
+        let builder = ok_or_panic(unsafe {
+            update_table_txn_builder_add_column(builder, &field, engine.shallow_copy())
+        });
+        match columns {
+            Some(columns) => with_ffi_column_names(&columns, |names| {
+                ok_or_panic(unsafe {
+                    update_table_txn_builder_with_clustering_columns(
+                        builder,
+                        &names,
+                        engine.shallow_copy(),
+                    )
+                })
+            }),
+            None => builder,
+        }
+    }
+
+    /// Commits [`alter_clustering_builder_via_ffi`] and returns the reloaded snapshot.
     fn alter_clustering_via_ffi(
         store: Arc<DynObjectStore>,
         table_url: &Url,
@@ -4569,55 +4615,7 @@ mod tests {
         let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
             .build(test_engine)?
             .into();
-        let mut builder = ok_or_panic(unsafe {
-            new_update_table_txn_builder(
-                snapshot_handle.shallow_copy(),
-                KernelUpdateTableOperation::AlterTable,
-                ffi_str("test-engine/1.0"),
-                false,
-                engine.shallow_copy(),
-            )
-        });
-        match columns {
-            Some(columns) => {
-                let paths: Vec<Vec<KernelStringSlice>> = columns
-                    .iter()
-                    .map(|path| path.iter().map(|segment| ffi_str(segment)).collect())
-                    .collect();
-                let names: Vec<FfiColumnName> = paths
-                    .iter()
-                    .map(|path| FfiColumnName {
-                        path: unsafe { FfiStringArray::new_unsafe(path) },
-                    })
-                    .collect();
-                // An empty array is passed with a null pointer, as the FFI slice contract allows.
-                let names = if names.is_empty() {
-                    FfiColumnNameArray {
-                        ptr: std::ptr::null(),
-                        len: 0,
-                    }
-                } else {
-                    unsafe { FfiColumnNameArray::new_unsafe(&names) }
-                };
-                builder = ok_or_panic(unsafe {
-                    update_table_txn_builder_with_clustering_columns(
-                        builder,
-                        &names,
-                        engine.shallow_copy(),
-                    )
-                });
-            }
-            None => {
-                let fields = vec![StructField::nullable("added", DataType::LONG)];
-                let field = EngineSchema {
-                    schema: &fields as *const Vec<StructField> as *mut c_void,
-                    visitor: visit_test_schema,
-                };
-                builder = ok_or_panic(unsafe {
-                    update_table_txn_builder_add_column(builder, &field, engine.shallow_copy())
-                });
-            }
-        }
+        let builder = alter_clustering_builder_via_ffi(&snapshot_handle, &engine, columns);
         let txn =
             ok_or_panic(unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) });
         let committed = ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });
@@ -4661,6 +4659,71 @@ mod tests {
                 .get_physical_clustering_columns(&test_engine)?,
             expected
         );
+        Ok(())
+    }
+
+    /// A path that cannot be decoded fails the setter and consumes the builder. A path that does
+    /// not resolve fails `build` and leaves the table unchanged.
+    #[rstest]
+    #[case::invalid_utf8(true)]
+    #[case::unresolved(false)]
+    #[tokio::test]
+    async fn test_update_table_txn_builder_clustering_columns_errors(
+        #[case] invalid_utf8: bool,
+    ) -> delta_kernel::Result<()> {
+        let (store, test_engine, table_url) =
+            test_utils::engine_store_setup("update_clustering_errors", None);
+        create_table(
+            &table_url,
+            schema_ref! { nullable "id": INTEGER },
+            "test-engine/1.0",
+            false,
+        )
+        .with_data_layout(DataLayout::clustered(["id"]))
+        .build(&test_engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&test_engine)?
+        .unwrap_committed();
+        let engine = engine_handle_for_store(store);
+        let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
+            .build(&test_engine)?
+            .into();
+
+        if invalid_utf8 {
+            let builder = alter_clustering_builder_via_ffi(&snapshot_handle, &engine, None);
+            let invalid_bytes = [0xff];
+            let segment = [KernelStringSlice {
+                ptr: invalid_bytes.as_ptr().cast(),
+                len: invalid_bytes.len(),
+            }];
+            let column = [FfiColumnName {
+                path: unsafe { FfiStringArray::new_unsafe(&segment) },
+            }];
+            let columns = unsafe { FfiColumnNameArray::new_unsafe(&column) };
+            let result = unsafe {
+                update_table_txn_builder_with_clustering_columns(
+                    builder,
+                    &columns,
+                    engine.shallow_copy(),
+                )
+            };
+            // The setter consumes the builder on error; Miri checks its release.
+            assert_extern_result_error_with_message(result, FFIKernelError::Utf8Error, None);
+        } else {
+            let builder = alter_clustering_builder_via_ffi(
+                &snapshot_handle,
+                &engine,
+                Some(vec![vec!["missing"]]),
+            );
+            let result = unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) };
+            assert_extern_result_error_contains(result, FFIKernelError::GenericError, "not found");
+        }
+        unsafe {
+            free_snapshot(snapshot_handle);
+            free_engine(engine);
+        }
+
+        let snapshot = Snapshot::builder_for(table_url.clone()).build(&test_engine)?;
+        assert_eq!(snapshot.version(), 0);
         Ok(())
     }
 
