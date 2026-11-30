@@ -630,6 +630,8 @@ mod tests {
     #[case::mode_change_with_schema_change(&[], &[(COLUMN_MAPPING_MODE, Some("name"))], true, "Cannot update mapping mode and perform schema evolution")]
     #[case::enable_row_tracking(&[], &[(ENABLE_ROW_TRACKING, Some("true"))], false, "Row tracking support cannot be changed")]
     #[case::disable_row_tracking(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, Some("false"))], false, "Row tracking support cannot be changed")]
+    #[case::row_tracking_to_value_that_does_not_parse_as_true(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, Some("TRUE"))], false, "Row tracking support cannot be changed")]
+    #[case::iceberg_compat_v3_to_value_that_does_not_parse_as_true(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], &[(ENABLE_ICEBERG_COMPAT_V3, Some("TRUE"))], false, "Disabling delta.enableIcebergCompatV3 on an existing table is not allowed")]
     #[case::remove_row_tracking(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, None)], false, "Row tracking support cannot be changed")]
     #[case::enable_iceberg_compat_v3(&[], &[(ENABLE_ICEBERG_COMPAT_V3, Some("true"))], false, "Cannot enable delta.enableIcebergCompatV3 on an existing table")]
     #[case::disable_iceberg_compat_v3(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], &[(ENABLE_ICEBERG_COMPAT_V3, Some("false"))], false, "Disabling delta.enableIcebergCompatV3 on an existing table is not allowed")]
@@ -756,12 +758,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn iceberg_compat_update_assigns_missing_nested_ids_and_keeps_existing_ones() {
-        let created = iceberg_compat_v2_table();
-        let expected_arr = nested_ids(&created, "arr");
-        assert!(expected_arr.is_some());
-        // Drop the nested ids of `arr` to model a table written without them.
+    /// The metadata of `config` with the nested ids of `arr` dropped, modelling a table written
+    /// without them.
+    fn without_arr_nested_ids(config: &TableConfiguration) -> Metadata {
         struct DropNestedIds;
         impl<'a> SchemaTransform<'a> for DropNestedIds {
             transform_output_type!(|'a, T| Cow<'a, T>);
@@ -776,13 +775,71 @@ mod tests {
             }
         }
         let stripped = DropNestedIds
-            .transform_struct(&created.logical_schema())
+            .transform_struct(&config.logical_schema())
             .into_owned();
-        let metadata = created
+        config
             .metadata()
             .clone()
             .with_schema(Arc::new(stripped))
-            .unwrap();
+            .unwrap()
+    }
+
+    /// A protocol that supports `icebergCompatV2` does not get nested ids when the property does
+    /// not parse as `true`.
+    #[rstest]
+    fn property_update_skips_nested_ids_when_iceberg_compat_is_not_enabled(
+        #[values("TRUE", "false")] compat_value: &str,
+    ) {
+        let created = iceberg_compat_v2_table();
+        let metadata = without_arr_nested_ids(&created)
+            .with_configuration_entry(ENABLE_ICEBERG_COMPAT_V2, compat_value.to_string());
+        let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
+        assert!(read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
+        assert!(!read_config.is_feature_enabled(&TableFeature::IcebergCompatV2));
+
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
+        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+
+        assert_eq!(nested_ids(&prepared.table_config, "arr"), None);
+        assert_eq!(
+            prepared
+                .table_config
+                .table_properties()
+                .column_mapping_max_column_id,
+            read_config.table_properties().column_mapping_max_column_id
+        );
+    }
+
+    /// UniForm requires a supported IcebergCompat feature, not only the property.
+    #[test]
+    fn uniform_without_supported_iceberg_compat_feature_is_rejected() {
+        let created = create_test_table(test_schema_flat(), &[(COLUMN_MAPPING_MODE, "name")]);
+        let read_config = with_protocol_and_metadata(
+            &created,
+            Some(metadata_with_changes(
+                &created,
+                &[
+                    (ENABLE_ICEBERG_COMPAT_V2, Some("true")),
+                    (UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg")),
+                ],
+            )),
+            None,
+        );
+        assert!(!read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
+
+        let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
+        assert_result_error_with_message(
+            prepare_update_table_metadata(&read_config, requested, false),
+            "to enable iceberg uniform format",
+        );
+    }
+
+    #[test]
+    fn iceberg_compat_update_assigns_missing_nested_ids_and_keeps_existing_ones() {
+        let created = iceberg_compat_v2_table();
+        let expected_arr = nested_ids(&created, "arr");
+        assert!(expected_arr.is_some());
+        let metadata = without_arr_nested_ids(&created);
         let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
         let read_max_id = read_config
             .table_properties()
@@ -923,14 +980,16 @@ mod tests {
         assert_eq!(prepared.table_config.protocol(), read_config.protocol());
     }
 
-    #[test]
-    fn iceberg_compat_update_rewrites_stale_max_column_id() {
+    #[rstest]
+    fn iceberg_compat_update_rewrites_stale_or_missing_max_column_id(
+        #[values(Some("1"), None)] configured: Option<&str>,
+    ) {
         let created = iceberg_compat_v2_table();
         let max_id = created
             .table_properties()
             .column_mapping_max_column_id
             .unwrap();
-        let stale = metadata_with_changes(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, Some("1"))]);
+        let stale = metadata_with_changes(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, configured)]);
         let read_config = with_protocol_and_metadata(&created, Some(stale), None);
 
         let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
