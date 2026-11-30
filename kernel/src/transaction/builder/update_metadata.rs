@@ -581,6 +581,62 @@ mod tests {
     }
 
     #[rstest]
+    fn enabling_name_mode_replaces_leftover_annotations_and_continues_max_id(
+        #[values(None, Some(10))] configured_max_id: Option<i64>,
+    ) {
+        let created = create_test_table(test_schema_flat(), &[]);
+        let stale = StructType::try_new(created.logical_schema().fields().map(|field| {
+            field.clone().with_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String(format!("col-stale-{}", field.name())),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(1),
+                ),
+            ])
+        }))
+        .unwrap();
+        let mut metadata = created
+            .metadata()
+            .clone()
+            .with_schema(Arc::new(stale))
+            .unwrap();
+        if let Some(max_id) = configured_max_id {
+            metadata =
+                metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, max_id.to_string());
+        }
+        let read_config = with_pm(&created, Some(metadata), None);
+        let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
+
+        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+
+        let config = &prepared.table_config;
+        let base = configured_max_id.unwrap_or(0);
+        let mut ids = Vec::new();
+        for field in config.logical_schema().fields() {
+            assert_eq!(
+                field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
+                Some(&MetadataValue::String(field.name().clone()))
+            );
+            let Some(MetadataValue::Number(id)) =
+                field.get_config_value(&ColumnMetadataKey::ColumnMappingId)
+            else {
+                panic!("missing id on {}", field.name());
+            };
+            ids.push(*id);
+        }
+        ids.sort_unstable();
+        let field_count = ids.len() as i64;
+        assert_eq!(ids, ((base + 1)..=(base + field_count)).collect::<Vec<_>>());
+        assert_eq!(
+            config.table_properties().column_mapping_max_column_id,
+            Some(base + field_count)
+        );
+    }
+
+    #[rstest]
     #[case::name_to_none(&[(COLUMN_MAPPING_MODE, "name")], &[(COLUMN_MAPPING_MODE, Some("none"))], false, "Changing column mapping mode from 'name' to 'none' is not supported")]
     #[case::none_to_id(&[], &[(COLUMN_MAPPING_MODE, Some("id"))], false, "Changing column mapping mode from 'none' to 'id' is not supported")]
     #[case::name_to_id(&[(COLUMN_MAPPING_MODE, "name")], &[(COLUMN_MAPPING_MODE, Some("id"))], false, "Changing column mapping mode from 'name' to 'id' is not supported")]
