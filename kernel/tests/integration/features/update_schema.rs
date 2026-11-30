@@ -1221,20 +1221,14 @@ async fn updated_schema_keeps_type_change_history_omitted_by_the_caller() -> del
         None,
     )?;
     let widen_i = |schema: &StructType, data_type: DataType, keep_history: bool| {
-        let mut i = StructField {
-            data_type,
-            ..field(schema, "i")
-        };
+        let mut fields = retype(schema, "i", data_type);
         if !keep_history {
-            i.metadata.remove(ColumnMetadataKey::TypeChanges.as_ref());
-        }
-        let fields = schema.fields().map(|f| {
-            if f.name() == "i" {
-                i.clone()
-            } else {
-                f.clone()
+            for field in &mut fields {
+                field
+                    .metadata
+                    .remove(ColumnMetadataKey::TypeChanges.as_ref());
             }
-        });
+        }
         with_fields(fields)
     };
     let first = update_schema(
