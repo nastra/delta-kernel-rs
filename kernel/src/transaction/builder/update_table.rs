@@ -87,7 +87,7 @@ pub struct UpdateTableBuilderState {
     is_blind_append: bool,
 }
 
-/// The schema change a builder requests. A builder holds at most one form.
+/// The schema change a builder requests.
 enum SchemaChange {
     /// Incremental operations, applied in call order.
     Operations(Vec<SchemaOperation>),
@@ -342,13 +342,16 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// The schema can be combined with property changes in the same transaction.
     ///
     /// The table must use column mapping and have a valid `delta.columnMapping.maxColumnId`, even
-    /// if no field is added. [`build`](Self::build) rejects any other change, such as type changes,
-    /// nullability tightening, moves to a different parent, new fields that are non-nullable at
-    /// any depth or carry a default or Kernel-managed metadata, changes to protocol-defined field
-    /// metadata such as identity, invariants, or type-change history, dropping or renaming a
-    /// partition or `delta.dataSkippingStatsColumns` column, dropping a clustering column,
-    /// renaming a collated field, keeping only partition columns, or naming a top-level field
-    /// after a configured materialized row-tracking column.
+    /// if no field is added. [`build`](Self::build) rejects any other change, including:
+    /// - type changes, nullability tightening, and moves to a different parent;
+    /// - new fields that are non-nullable at any depth, or that carry a default value, a generation
+    ///   expression, identity-column metadata, or Kernel-managed metadata;
+    /// - changes to protocol-defined metadata of existing fields, such as identity-column settings,
+    ///   invariants, or type-change history;
+    /// - dropping or renaming a partition or `delta.dataSkippingStatsColumns` column, dropping a
+    ///   clustering column, or renaming a collated field;
+    /// - keeping only partition columns, or naming a top-level field after a configured
+    ///   materialized row-tracking column.
     ///
     /// It also rejects tables with CHECK constraints, and the table guards listed on
     /// [`build`](Self::build) apply. It cannot be combined with

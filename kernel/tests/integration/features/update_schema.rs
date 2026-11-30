@@ -348,7 +348,6 @@ async fn updated_schema_changes_nested_fields_preserving_identity() -> delta_ker
     Ok(())
 }
 
-/// Decodes `rows` (one JSON object per line) into a batch with the table's Arrow schema.
 #[rstest]
 #[tokio::test]
 async fn updated_schema_in_a_data_write_applies_to_the_written_files(
@@ -423,6 +422,7 @@ async fn updated_schema_in_a_data_write_applies_to_the_written_files(
     Ok(())
 }
 
+/// Decodes `rows` (one JSON object per line) into a batch with the table's Arrow schema.
 fn batch_from_json(snapshot: &Snapshot, rows: &str) -> RecordBatch {
     let schema: ArrowSchema = snapshot.schema().as_ref().try_into_arrow().unwrap();
     ReaderBuilder::new(Arc::new(schema))
