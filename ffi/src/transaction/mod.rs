@@ -4565,6 +4565,20 @@ mod tests {
         Ok(())
     }
 
+    /// Creates a table at `table_url` with `schema`, clustered by `id`.
+    fn create_clustered_by_id(
+        table_url: &Url,
+        schema: SchemaRef,
+        engine: &dyn delta_kernel::Engine,
+    ) -> delta_kernel::Result<()> {
+        create_table(table_url, schema, "test-engine/1.0", false)
+            .with_data_layout(DataLayout::clustered(["id"]))
+            .build(engine, Box::new(FileSystemCommitter::new()))?
+            .commit(engine)?
+            .unwrap_committed();
+        Ok(())
+    }
+
     /// Starts an ALTER TABLE through FFI that adds the column `added` and, when `columns` is
     /// `Some`, sets the clustering columns. Adding the column keeps the ALTER non-empty when the
     /// setter is skipped.
@@ -4645,11 +4659,7 @@ mod tests {
             nullable "id": INTEGER,
             nullable "parent": { nullable "child.with.dot": STRING },
         };
-        create_table(&table_url, schema, "test-engine/1.0", false)
-            .with_data_layout(DataLayout::clustered(["id"]))
-            .build(&test_engine, Box::new(FileSystemCommitter::new()))?
-            .commit(&test_engine)?
-            .unwrap_committed();
+        create_clustered_by_id(&table_url, schema, &test_engine)?;
 
         let snapshot = alter_clustering_via_ffi(store, &table_url, &test_engine, columns)?;
         assert_eq!(snapshot.version(), 1);
@@ -4662,66 +4672,95 @@ mod tests {
         Ok(())
     }
 
-    /// A path that cannot be decoded fails the setter and consumes the builder. A path that does
-    /// not resolve fails `build` and leaves the table unchanged.
+    /// Malformed input fails the setter and consumes the builder; Miri checks its release.
     #[rstest]
-    #[case::invalid_utf8(true)]
-    #[case::unresolved(false)]
+    #[case::null_array(true, false, FFIKernelError::GenericError)]
+    #[case::null_path(false, false, FFIKernelError::GenericError)]
+    #[case::invalid_utf8(false, true, FFIKernelError::Utf8Error)]
     #[tokio::test]
-    async fn test_update_table_txn_builder_clustering_columns_errors(
+    async fn test_update_table_txn_builder_clustering_columns_reject_malformed_input(
+        #[case] null_array: bool,
         #[case] invalid_utf8: bool,
+        #[case] expected: FFIKernelError,
     ) -> delta_kernel::Result<()> {
         let (store, test_engine, table_url) =
-            test_utils::engine_store_setup("update_clustering_errors", None);
-        create_table(
+            test_utils::engine_store_setup("update_clustering_malformed", None);
+        create_clustered_by_id(
             &table_url,
             schema_ref! { nullable "id": INTEGER },
-            "test-engine/1.0",
-            false,
-        )
-        .with_data_layout(DataLayout::clustered(["id"]))
-        .build(&test_engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&test_engine)?
-        .unwrap_committed();
+            &test_engine,
+        )?;
         let engine = engine_handle_for_store(store);
         let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
             .build(&test_engine)?
             .into();
+        let builder = alter_clustering_builder_via_ffi(&snapshot_handle, &engine, None);
 
-        if invalid_utf8 {
-            let builder = alter_clustering_builder_via_ffi(&snapshot_handle, &engine, None);
-            let invalid_bytes = [0xff];
-            let segment = [KernelStringSlice {
-                ptr: invalid_bytes.as_ptr().cast(),
-                len: invalid_bytes.len(),
-            }];
-            let column = [FfiColumnName {
-                path: unsafe { FfiStringArray::new_unsafe(&segment) },
-            }];
-            let columns = unsafe { FfiColumnNameArray::new_unsafe(&column) };
-            let result = unsafe {
-                update_table_txn_builder_with_clustering_columns(
-                    builder,
-                    &columns,
-                    engine.shallow_copy(),
-                )
-            };
-            // The setter consumes the builder on error; Miri checks its release.
-            assert_extern_result_error_with_message(result, FFIKernelError::Utf8Error, None);
+        let invalid_bytes = [0xff];
+        let segment = [KernelStringSlice {
+            ptr: invalid_bytes.as_ptr().cast(),
+            len: invalid_bytes.len(),
+        }];
+        let column = [FfiColumnName {
+            path: if invalid_utf8 {
+                unsafe { FfiStringArray::new_unsafe(&segment) }
+            } else {
+                FfiStringArray {
+                    ptr: std::ptr::null(),
+                    len: 1,
+                }
+            },
+        }];
+        let columns = if null_array {
+            FfiColumnNameArray {
+                ptr: std::ptr::null(),
+                len: 1,
+            }
         } else {
-            let builder = alter_clustering_builder_via_ffi(
-                &snapshot_handle,
-                &engine,
-                Some(vec![vec!["missing"]]),
-            );
-            let result = unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) };
-            assert_extern_result_error_contains(result, FFIKernelError::GenericError, "not found");
-        }
+            unsafe { FfiColumnNameArray::new_unsafe(&column) }
+        };
+        let result = unsafe {
+            update_table_txn_builder_with_clustering_columns(
+                builder,
+                &columns,
+                engine.shallow_copy(),
+            )
+        };
+        assert_extern_result_error_with_message(result, expected, None);
         unsafe {
             free_snapshot(snapshot_handle);
             free_engine(engine);
         }
+        Ok(())
+    }
 
+    /// A path that does not resolve fails `build` and leaves the table unchanged.
+    #[tokio::test]
+    async fn test_update_table_txn_builder_clustering_columns_fail_build_when_unresolved()
+    -> delta_kernel::Result<()> {
+        let (store, test_engine, table_url) =
+            test_utils::engine_store_setup("update_clustering_unresolved", None);
+        create_clustered_by_id(
+            &table_url,
+            schema_ref! { nullable "id": INTEGER },
+            &test_engine,
+        )?;
+        let engine = engine_handle_for_store(store);
+        let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
+            .build(&test_engine)?
+            .into();
+        let builder = alter_clustering_builder_via_ffi(
+            &snapshot_handle,
+            &engine,
+            Some(vec![vec!["missing"]]),
+        );
+
+        let result = unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) };
+        assert_extern_result_error_contains(result, FFIKernelError::GenericError, "not found");
+        unsafe {
+            free_snapshot(snapshot_handle);
+            free_engine(engine);
+        }
         let snapshot = Snapshot::builder_for(table_url.clone()).build(&test_engine)?;
         assert_eq!(snapshot.version(), 0);
         Ok(())
