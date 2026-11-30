@@ -11,7 +11,7 @@ use super::update_metadata::prepare_update_table_metadata;
 use crate::actions::Metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::StructField;
+use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -23,6 +23,7 @@ use crate::table_properties::{
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
+use crate::transaction::schema_update::evolve_metadata_to_schema;
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
@@ -76,7 +77,7 @@ pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<U
 pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
-    schema_changes: Option<Vec<SchemaOperation>>,
+    schema_change: Option<SchemaChange>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
     /// call; later calls override earlier values for the same canonical key at build.
@@ -86,6 +87,26 @@ pub struct UpdateTableBuilderState {
     is_blind_append: bool,
 }
 
+/// The schema change a builder requests.
+enum SchemaChange {
+    /// Incremental operations, applied in call order.
+    Operations(Vec<SchemaOperation>),
+    /// The complete schema from `with_updated_schema`.
+    Replace(SchemaRef),
+    /// Both forms were requested; `build` rejects this.
+    Conflicting,
+}
+
+impl std::fmt::Debug for SchemaChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operations(operations) => write!(f, "Operations({})", operations.len()),
+            Self::Replace(_) => f.write_str("Replace"),
+            Self::Conflicting => f.write_str("Conflicting"),
+        }
+    }
+}
+
 impl UpdateTableBuilderState {
     fn has_property_changes(&self) -> bool {
         self.properties_added.iter().any(|batch| !batch.is_empty())
@@ -93,7 +114,41 @@ impl UpdateTableBuilderState {
     }
 
     fn has_metadata_changes(&self) -> bool {
-        self.schema_changes.is_some() || self.has_property_changes()
+        self.has_schema_changes() || self.has_property_changes()
+    }
+
+    fn has_schema_changes(&self) -> bool {
+        self.schema_change.is_some()
+    }
+
+    fn push_schema_operations(&mut self, operations: impl IntoIterator<Item = SchemaOperation>) {
+        match &mut self.schema_change {
+            None => {
+                self.schema_change =
+                    Some(SchemaChange::Operations(operations.into_iter().collect()))
+            }
+            Some(SchemaChange::Operations(queued)) => queued.extend(operations),
+            Some(SchemaChange::Replace(_) | SchemaChange::Conflicting) => {
+                self.schema_change = Some(SchemaChange::Conflicting)
+            }
+        }
+    }
+
+    fn replace_schema(&mut self, schema: SchemaRef) {
+        self.schema_change = match self.schema_change {
+            None | Some(SchemaChange::Replace(_)) => Some(SchemaChange::Replace(schema)),
+            Some(SchemaChange::Operations(_) | SchemaChange::Conflicting) => {
+                Some(SchemaChange::Conflicting)
+            }
+        };
+    }
+
+    #[cfg(test)]
+    fn schema_operations(&self) -> Option<&[SchemaOperation]> {
+        match &self.schema_change {
+            Some(SchemaChange::Operations(operations)) => Some(operations),
+            _ => None,
+        }
     }
 }
 
@@ -102,10 +157,7 @@ impl<MODE: ExecutionMode> std::fmt::Debug for TransactionBuilder<UpdateTable, MO
         f.debug_struct("UpdateTableTransactionBuilder")
             .field("snapshot_version", &self.local_state.snapshot.version())
             .field("operation", &self.local_state.operation)
-            .field(
-                "schema_change_count",
-                &self.local_state.schema_changes.as_ref().map_or(0, Vec::len),
-            )
+            .field("schema_change", &self.local_state.schema_change)
             .field(
                 "properties_added_count",
                 &self
@@ -135,7 +187,7 @@ impl TransactionBuilder<UpdateTable> {
             local_state: UpdateTableBuilderState {
                 snapshot,
                 operation,
-                schema_changes: None,
+                schema_change: None,
                 properties_added: Vec::new(),
                 properties_removed: HashSet::new(),
                 domain_metadata_removals: Vec::new(),
@@ -226,26 +278,22 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             changes.peek().is_some(),
             KernelError::generic("with_schema_changes requires at least one schema operation")
         );
-        self.local_state
-            .schema_changes
-            .get_or_insert_with(Vec::new)
-            .extend(changes);
+        self.local_state.push_schema_operations(changes);
         Ok(self)
     }
 
     /// Adds a nullable top-level column to the table schema.
     ///
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
-    /// must be nullable because existing data files do not contain it. Its name must not equal a
-    /// configured materialized row-tracking column name. On column-mapping tables, Kernel assigns
-    /// or preserves column-mapping IDs and physical names.
+    /// it and every field nested in it must be nullable because existing data files do not
+    /// contain it. It must not be a metadata column, and its name must not equal a configured
+    /// materialized row-tracking column name. On column-mapping tables, Kernel assigns or
+    /// preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column(mut self, field: StructField) -> Self {
         self.local_state
-            .schema_changes
-            .get_or_insert_with(Vec::new)
-            .push(SchemaOperation::add_column(None, field));
+            .push_schema_operations([SchemaOperation::add_column(None, field)]);
         self
     }
 
@@ -253,17 +301,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// An empty `parent` targets the root schema. At the root, the name must not equal a configured
     /// materialized row-tracking column name. Path segments may traverse nested structs, array
-    /// elements, map keys, and map values, but the resolved parent must be a struct. The field must
-    /// be nullable, must not be a metadata column, and must not collide case-insensitively with a
-    /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
-    /// physical names.
+    /// elements, map keys, and map values, but the resolved parent must be a struct. The field and
+    /// every field nested in it must be nullable. The field must not be a metadata column, and must
+    /// not collide case-insensitively with a sibling. On column-mapping tables, Kernel assigns or
+    /// preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column_at(mut self, parent: ColumnName, field: StructField) -> Self {
         self.local_state
-            .schema_changes
-            .get_or_insert_with(Vec::new)
-            .push(SchemaOperation::add_column(parent, field));
+            .push_schema_operations([SchemaOperation::add_column(parent, field)]);
         self
     }
 
@@ -273,9 +319,46 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// is unchanged, but the transaction still emits its metadata action.
     pub fn set_nullable(mut self, column: ColumnName) -> Self {
         self.local_state
-            .schema_changes
-            .get_or_insert_with(Vec::new)
-            .push(SchemaOperation::SetNullable { column });
+            .push_schema_operations([SchemaOperation::SetNullable { column }]);
+        self
+    }
+
+    /// Replaces the table schema with `schema`, the complete desired schema.
+    ///
+    /// Start from [`Snapshot::schema`](crate::Snapshot::schema) and modify it: existing fields are
+    /// identified by their column-mapping ID, so keep each retained field's column-mapping
+    /// metadata. A field without column-mapping metadata is new and receives a fresh ID and
+    /// physical name; new fields must not carry column-mapping metadata of their own. Omitting an
+    /// existing field drops it. Retained fields keep their Kernel-managed metadata (type-change
+    /// history, Parquet field ids) even if `schema` omits it. Repeated calls replace the previous
+    /// schema.
+    ///
+    /// Supported changes are adding nullable fields, dropping fields, renaming fields, reordering
+    /// fields within their struct, changing comments and other non-protocol field metadata, and
+    /// relaxing nullability. Existing fields keep their physical names, so data files are not
+    /// rewritten, and `delta.columnMapping.maxColumnId` never decreases. `build()` adds any table
+    /// feature the new schema requires, as described in
+    /// [Schema changes](UpdateTableTransactionBuilder#schema-changes).
+    /// The schema can be combined with property changes in the same transaction.
+    ///
+    /// The table must use column mapping and have a valid `delta.columnMapping.maxColumnId`, even
+    /// if no field is added. [`build`](Self::build) rejects any other change, including:
+    /// - type changes, nullability tightening, and moves to a different parent;
+    /// - new fields that are non-nullable at any depth, or that carry a default value, a generation
+    ///   expression, identity-column metadata, or Kernel-managed metadata;
+    /// - changes to protocol-defined metadata of existing fields, such as identity-column settings,
+    ///   invariants, or type-change history;
+    /// - dropping or renaming a partition or `delta.dataSkippingStatsColumns` column, dropping a
+    ///   clustering column, or renaming a collated field;
+    /// - keeping only partition columns, or naming a top-level field after a configured
+    ///   materialized row-tracking column.
+    ///
+    /// It also rejects tables with CHECK constraints, and the table guards listed on
+    /// [`build`](Self::build) apply. It cannot be combined with
+    /// [`add_column`](Self::add_column), [`add_column_at`](Self::add_column_at), or
+    /// [`set_nullable`](Self::set_nullable) in the same transaction.
+    pub fn with_updated_schema(mut self, schema: SchemaRef) -> Self {
+        self.local_state.replace_schema(schema);
         self
     }
 
@@ -360,10 +443,18 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append requires data_change to be true",
             ));
         }
-        if self.local_state.is_blind_append && self.local_state.schema_changes.is_some() {
+        if self.local_state.is_blind_append && self.local_state.has_schema_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include schema changes",
             ));
+        }
+        // Incremental operations would have to be resolved against either the snapshot schema or
+        // the replacement schema, so the two forms are kept exclusive.
+        if matches!(
+            self.local_state.schema_change,
+            Some(SchemaChange::Conflicting)
+        ) {
+            return Err(conflicting_schema_changes());
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
             return Err(KernelError::invalid_transaction_state(
@@ -418,10 +509,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
         local_state,
         _mode: _,
     } = builder;
+    let has_schema_changes = local_state.has_schema_changes();
     let UpdateTableBuilderState {
         snapshot: read_snapshot,
         operation,
-        schema_changes,
+        schema_change,
         properties_added,
         properties_removed,
         domain_metadata_removals,
@@ -468,9 +560,17 @@ fn try_new_update_table<MODE: ExecutionMode>(
     )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
-    let has_schema_changes = schema_changes.is_some();
-    let metadata = match schema_changes {
-        Some(changes) => apply_schema_changes(&effective_table_config, changes)?,
+    if has_schema_changes {
+        ensure_schema_changes_supported(&effective_table_config)?;
+    }
+    let metadata = match schema_change {
+        Some(SchemaChange::Operations(operations)) => {
+            evolve_metadata(&effective_table_config, operations)?
+        }
+        Some(SchemaChange::Replace(schema)) => {
+            evolve_metadata_to_schema(&effective_table_config, &schema)?
+        }
+        Some(SchemaChange::Conflicting) => return Err(conflicting_schema_changes().into()),
         None => effective_table_config.metadata().clone(),
     };
     let properties_added = if properties_added.is_empty() {
@@ -509,8 +609,13 @@ fn try_new_update_table<MODE: ExecutionMode>(
         metadata
     };
     let (effective_table_config, should_emit_protocol) = if should_emit_metadata {
-        let prepared =
-            prepare_update_table_metadata(&effective_table_config, metadata, has_schema_changes)?;
+        // This builder cannot change clustering columns, so the snapshot's are final.
+        let prepared = prepare_update_table_metadata(
+            &effective_table_config,
+            metadata,
+            has_schema_changes,
+            clustering_columns.as_deref(),
+        )?;
         (prepared.table_config, prepared.should_emit_protocol)
     } else {
         (effective_table_config, false)
@@ -534,13 +639,16 @@ fn try_new_update_table<MODE: ExecutionMode>(
     })
 }
 
-/// Applies `changes` to the schema of `table_config` and returns the evolved metadata. The result
-/// is validated by [`prepare_update_table_metadata`], which first derives the protocol features the
-/// evolved schema requires.
-fn apply_schema_changes(
-    table_config: &TableConfiguration,
-    changes: Vec<SchemaOperation>,
-) -> Result<Metadata> {
+fn conflicting_schema_changes() -> KernelError {
+    KernelError::invalid_transaction_state(
+        "with_updated_schema cannot be combined with incremental schema operations in one \
+         transaction",
+    )
+}
+
+/// Rejects schema changes on tables with IcebergCompat, column defaults, or generation
+/// expressions, whose field IDs or field references a schema change would leave stale.
+fn ensure_schema_changes_supported(table_config: &TableConfiguration) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
         .find(|feature| table_config.is_feature_enabled(feature));
@@ -562,7 +670,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    evolve_metadata(table_config, changes).map_err(Into::into)
+    Ok(())
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.
@@ -684,16 +792,16 @@ mod tests {
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::expressions::ColumnName;
-    use crate::expressions::column_name;
-    use crate::schema::{DataType, StructField, schema_ref};
+    use crate::expressions::{ColumnName, column_name};
+    use crate::schema::{DataType, StructField, StructType, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
     use crate::table_properties::{
-        ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, MATERIALIZED_ROW_ID_COLUMN_NAME,
+        COLUMN_MAPPING_MODE, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
+        MATERIALIZED_ROW_ID_COLUMN_NAME,
     };
     use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
@@ -775,7 +883,7 @@ mod tests {
 
         assert!(debug.contains("UpdateTableTransactionBuilder"));
         assert!(debug.contains("operation: Write"));
-        assert!(debug.contains("schema_change_count: 1"));
+        assert!(debug.contains("schema_change: Some(Operations(1))"));
         Ok(())
     }
 
@@ -864,10 +972,7 @@ mod tests {
                 StructField::nullable("child", DataType::STRING),
             );
 
-        assert_eq!(
-            builder.local_state.schema_changes.as_ref().unwrap().len(),
-            1
-        );
+        assert_eq!(builder.local_state.schema_operations().unwrap().len(), 1);
         Ok(())
     }
 
@@ -1458,7 +1563,7 @@ mod tests {
         let builder = snapshot
             .clone()
             .update_table(operation.clone(), "test-engine", true);
-        assert!(builder.local_state.schema_changes.is_none());
+        assert!(!builder.local_state.has_schema_changes());
         let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
         if operation == UpdateTableOperation::AlterTable {
             let error = result.unwrap_err();
@@ -1497,10 +1602,7 @@ mod tests {
             )
             .with_schema_changes(input.changes())
             .expect("non-empty schema changes must be accepted by the setter");
-        assert_eq!(
-            builder.local_state.schema_changes.as_ref().unwrap().len(),
-            1
-        );
+        assert_eq!(builder.local_state.schema_operations().unwrap().len(), 1);
         let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
         if let Some(feature) = feature.filter(|_| feature_enabled) {
             assert!(
@@ -1556,10 +1658,7 @@ mod tests {
                 .with_schema_changes(input.changes())
                 .expect("non-empty schema changes must be accepted by the setter"),
         };
-        assert_eq!(
-            builder.local_state.schema_changes.as_ref().unwrap().len(),
-            1
-        );
+        assert_eq!(builder.local_state.schema_operations().unwrap().len(), 1);
         let error = builder.with_schema_changes([]).unwrap_err();
         assert!(matches!(&error, KernelError::Generic(message)
             if message == "with_schema_changes requires at least one schema operation"));
@@ -1584,7 +1683,7 @@ mod tests {
             .expect("subsequent non-empty schema changes must be accepted")
             .add_column(StructField::nullable("another_column", DataType::INTEGER));
 
-        let queued_changes = builder.local_state.schema_changes.as_deref().unwrap();
+        let queued_changes = builder.local_state.schema_operations().unwrap();
         assert!(matches!(
             queued_changes,
             [
@@ -1609,6 +1708,7 @@ mod tests {
         AlterTableBlindAppend,
         BlindAppendWithoutDataChange,
         BlindAppendWithSchemaChange,
+        BlindAppendWithUpdatedSchema,
         AlterTableWithDataChange,
     }
 
@@ -1623,6 +1723,10 @@ mod tests {
     )]
     #[case::blind_append_with_schema_change(
         InvalidIntent::BlindAppendWithSchemaChange,
+        "cannot include schema changes"
+    )]
+    #[case::blind_append_with_updated_schema(
+        InvalidIntent::BlindAppendWithUpdatedSchema,
         "cannot include schema changes"
     )]
     #[case::alter_with_data_change(
@@ -1641,6 +1745,7 @@ mod tests {
             _ => UpdateTableOperation::Write,
         };
         let data_change = !matches!(intent, InvalidIntent::BlindAppendWithoutDataChange);
+        let snapshot_schema = snapshot.schema();
         let builder = snapshot.update_table(operation, "test-engine", data_change);
         let builder = match intent {
             InvalidIntent::AlterTableBlindAppend => builder
@@ -1649,6 +1754,9 @@ mod tests {
             InvalidIntent::BlindAppendWithoutDataChange => builder.with_blind_append(),
             InvalidIntent::BlindAppendWithSchemaChange => builder
                 .add_column(StructField::nullable("new_column", DataType::STRING))
+                .with_blind_append(),
+            InvalidIntent::BlindAppendWithUpdatedSchema => builder
+                .with_updated_schema(snapshot_schema.clone())
                 .with_blind_append(),
             InvalidIntent::AlterTableWithDataChange => {
                 builder.add_column(StructField::nullable("new_column", DataType::STRING))
@@ -1856,6 +1964,183 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("domainMetadata"), "{error}");
+        Ok(())
+    }
+
+    /// Creates an in-memory column-mapping table clustered by `name`.
+    fn create_clustered_column_mapping_table() -> Result<(SyncEngine, SnapshotRef)> {
+        let engine = SyncEngine::in_memory();
+        let snapshot = create_table("memory:///", test_schema_flat(), "test", true)
+            .with_table_properties([("delta.columnMapping.mode", "name")])
+            .with_data_layout(DataLayout::clustered(["name"]))
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+        Ok((engine, snapshot))
+    }
+
+    #[rstest]
+    fn updated_schema_keeps_renamed_and_rejects_dropped_clustering_columns(
+        #[values(column_name!("name"), column_name!("address.city"))] clustering_column: ColumnName,
+        #[values(false, true)] drop: bool,
+    ) -> Result<()> {
+        let engine = SyncEngine::in_memory();
+        let address = StructType::try_new([
+            StructField::nullable("city", DataType::STRING),
+            StructField::nullable("zip", DataType::STRING),
+        ])?;
+        let schema = Arc::new(StructType::try_new([
+            StructField::nullable("id", DataType::INTEGER),
+            StructField::nullable("name", DataType::STRING),
+            StructField::nullable("address", address),
+        ])?);
+        let snapshot = create_table("memory:///", schema, "test", true)
+            .with_table_properties([(COLUMN_MAPPING_MODE, "name")])
+            .with_data_layout(DataLayout::Clustered {
+                columns: vec![clustering_column.clone()],
+            })
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+
+        // Drop or rename the leaf of `clustering_column` within its parent struct.
+        let (leaf, parent) = clustering_column.path().split_last().unwrap();
+        let renamed_leaf = format!("{leaf}_renamed");
+        let edit = |fields: &StructType| -> Result<StructType> {
+            let edited = fields
+                .fields()
+                .filter_map(|field| match field.name() == leaf {
+                    true if drop => None,
+                    true => Some(field.with_name(renamed_leaf.as_str())),
+                    false => Some(field.clone()),
+                });
+            Ok(StructType::try_new(edited)?)
+        };
+        let schema = snapshot.schema();
+        let updated = match parent {
+            [] => edit(&schema)?,
+            [parent] => {
+                let mut parent_field = schema.field(parent).unwrap().clone();
+                let DataType::Struct(inner) = parent_field.data_type() else {
+                    panic!("{parent} is a struct");
+                };
+                parent_field.data_type = edit(inner)?.into();
+                StructType::try_new(schema.fields().map(|field| {
+                    if field.name() == parent {
+                        parent_field.clone()
+                    } else {
+                        field.clone()
+                    }
+                }))?
+            }
+            _ => panic!("clustering columns here are at most two levels deep"),
+        };
+
+        let result = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_updated_schema(Arc::new(updated))
+            .build(&engine, Box::new(FileSystemCommitter::new()));
+        if drop {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "Cannot drop clustering column '{clustering_column}'"
+                )),
+                "{error}"
+            );
+            let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+            assert_eq!(reloaded.version(), snapshot.version());
+            return Ok(());
+        }
+        let committed = result?.commit(&engine)?.unwrap_post_commit_snapshot();
+        let reader = committed.reader();
+        assert_eq!(
+            reader.get_physical_clustering_columns(&engine)?,
+            snapshot.reader().get_physical_clustering_columns(&engine)?
+        );
+        let infos = reader.get_clustering_column_infos(&engine)?.unwrap();
+        let renamed_path = parent.iter().cloned().chain([renamed_leaf]);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].logical_column, ColumnName::new(renamed_path));
+        Ok(())
+    }
+
+    #[test]
+    fn updated_schema_with_a_case_insensitive_duplicate_is_rejected() -> Result<()> {
+        let (engine, snapshot) = create_clustered_column_mapping_table()?;
+        let schema = snapshot.schema();
+        // `StructType::try_new` rejects this; a schema built without validation must still fail.
+        let duplicate = StructType::new_unchecked([
+            schema.field("id").unwrap().clone(),
+            schema.field("name").unwrap().clone(),
+            StructField::nullable("NAME", DataType::STRING),
+        ]);
+        let error = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_updated_schema(Arc::new(duplicate))
+            .build(&engine, Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Duplicate field name (case-insensitive): 'NAME'"),
+            "{error}"
+        );
+
+        let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+        assert_eq!(reloaded.version(), snapshot.version());
+        assert_eq!(reloaded.schema(), snapshot.schema());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_updated_schema_counts_as_a_request_and_commits() -> Result<()> {
+        let (engine, snapshot) = create_clustered_column_mapping_table()?;
+        let transaction = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_updated_schema(snapshot.schema())
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        assert!(transaction.should_emit_metadata);
+        assert!(!transaction.should_emit_protocol);
+        transaction.commit(&engine)?.unwrap_committed();
+
+        let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
+        assert_eq!(reloaded.version(), snapshot.version() + 1);
+        assert_eq!(reloaded.schema(), snapshot.schema());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::iceberg_compat_v2(TableFeature::IcebergCompatV2, "icebergCompatV2 enabled")]
+    #[case::iceberg_compat_v3(TableFeature::IcebergCompatV3, "icebergCompatV3 enabled")]
+    #[case::column_defaults(TableFeature::AllowColumnDefaults, "allowColumnDefaults enabled")]
+    fn updated_schema_is_rejected_on_tables_kernel_cannot_evolve_yet(
+        #[case] feature: TableFeature,
+        #[case] expected: &str,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = create_schema_validation_table(Some(&feature), true);
+        let error = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_updated_schema(snapshot.schema())
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Kernel(KernelError::Unsupported(_))),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!(
+                "Schema changes are not yet supported on tables with {expected}"
+            )),
+            "{error}"
+        );
+
+        let reloaded = Snapshot::builder_for(snapshot.table_root()).build(engine.as_ref())?;
+        assert_eq!(reloaded.version(), snapshot.version());
         Ok(())
     }
 

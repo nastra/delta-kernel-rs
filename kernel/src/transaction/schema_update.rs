@@ -1,0 +1,383 @@
+//! Validates a complete replacement schema for an existing table and derives the metadata that
+//! commits it. See `UpdateTableTransactionBuilder::with_updated_schema` for the caller contract.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::actions::Metadata;
+use crate::expressions::ColumnName;
+use crate::schema::diff::{FieldChangeType, FieldUpdate, SchemaDiff};
+use crate::schema::validation::validate_schema;
+use crate::schema::{ColumnMetadataKey, FieldMetadataKeyKind, StructField, StructType};
+use crate::table_configuration::TableConfiguration;
+use crate::table_features::{ColumnIdAllocator, ColumnMappingMode, TableFeature};
+use crate::transaction::schema_evolution::{
+    metadata_with_schema, reject_metadata_columns, validate_new_field,
+};
+use crate::transforms::{SchemaTransform, for_each_column_field, transform_output_type};
+use crate::utils::require;
+use crate::{KernelError, KernelResult};
+
+/// Replaces the table schema with `schema` and returns the evolved metadata.
+///
+/// The result is not validated against the table protocol; callers derive any required protocol
+/// features and validate the final table configuration.
+pub(crate) fn evolve_metadata_to_schema(
+    table_config: &TableConfiguration,
+    schema: &StructType,
+) -> KernelResult<Metadata> {
+    let column_mapping_mode = table_config.column_mapping_mode();
+    // Without column mapping, fields have no stable identity across renames and drops.
+    require!(
+        column_mapping_mode != ColumnMappingMode::None,
+        KernelError::unsupported(
+            "Updating the table schema requires column mapping to be enabled on the table"
+        )
+    );
+    // CHECK constraints name columns in SQL by logical name, so a rename or drop could leave a
+    // constraint on a missing column, or bind it to a re-added column of the same name.
+    require!(
+        !table_config.has_check_constraints(),
+        KernelError::unsupported(
+            "Updating the table schema is not supported on tables with CHECK constraints"
+        )
+    );
+    let current_schema = table_config.logical_schema();
+    let mut column_ids = ColumnIdAllocator::try_new(
+        table_config.table_properties().column_mapping_max_column_id,
+        &current_schema,
+    )?;
+    // Unlike incremental operations, a replacement can drop fields. The property is then the only
+    // record of their ids, so a table without it is rejected even if no field is added.
+    column_ids.require_configured()?;
+
+    // Dropping every column would leave a table that can no longer be scanned, and re-added columns
+    // get fresh identities, so the data would be lost.
+    require!(
+        schema.fields().next().is_some(),
+        KernelError::schema(
+            "Cannot update the schema: the schema must contain at least one column"
+        )
+    );
+    // Partition values live in the log, not in data files, so a schema of only partition columns
+    // drops every column stored in the data files. CREATE TABLE rejects the same layout.
+    let partition_columns = table_config.metadata().partition_columns();
+    require!(
+        schema.fields().any(|field| !partition_columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(field.name()))),
+        KernelError::schema(
+            "Cannot update the schema: the table must keep at least one non-partition column"
+        )
+    );
+    for field in schema.fields() {
+        reject_metadata_columns(field)?;
+    }
+    let mut current_fields = HashMap::new();
+    for_each_column_field(&current_schema, |field| {
+        current_fields.extend(field.column_mapping_id().map(|id| (id, field)));
+        Ok(())
+    })?;
+    for_each_column_field(schema, |field| {
+        reject_caller_assigned_column_mapping_metadata(field, &current_fields)
+    })?;
+    let schema = assign_field_identities(schema, &current_fields, &mut column_ids)?;
+    let diff = SchemaDiff::new(&current_schema, &schema)
+        .map_err(|e| KernelError::schema(format!("Invalid schema update: {e}")))?;
+    // Updates first: a field moved into an added struct is reported as a move, not as an addition.
+    for update in &diff.updated_fields {
+        validate_field_update(update)?;
+    }
+    for added in &diff.added_fields {
+        validate_added_field(&added.field, &added.path)?;
+    }
+    // Runs before the final table configuration is built, which would otherwise reject the missing
+    // partition column without saying that it was dropped or renamed.
+    validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
+    // Property updates cannot enable change data feed on an existing table, so the read
+    // configuration decides the reserved-name check. Other column references are checked on the
+    // final configuration, see `validate_references_retained`.
+    validate_schema(
+        &schema,
+        column_mapping_mode,
+        table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
+    )?;
+
+    metadata_with_schema(table_config, Arc::new(schema), column_ids.grown())
+}
+
+/// Rejects column-mapping metadata that does not identify an existing field.
+///
+/// Kernel assigns the identity of new fields. A caller-chosen ID or physical name could belong to
+/// a field dropped earlier, whose values existing data files still contain.
+fn reject_caller_assigned_column_mapping_metadata(
+    field: &StructField,
+    current_fields: &HashMap<i64, &StructField>,
+) -> KernelResult<()> {
+    let annotations = field.validate_and_extract_existing_column_mapping_annotations()?;
+    match (annotations.id, annotations.physical_name) {
+        (None, None) => Ok(()),
+        (Some(id), Some(_)) if current_fields.contains_key(&id) => Ok(()),
+        (Some(id), Some(_)) => Err(KernelError::schema(format!(
+            "Field '{}' has column mapping id {id}, which does not belong to an existing field. \
+             Omit column mapping metadata from new fields; Kernel assigns it",
+            field.name()
+        ))),
+        _ => Err(KernelError::schema(format!(
+            "Field '{}' must carry both `{}` and `{}`, or neither",
+            field.name(),
+            ColumnMetadataKey::ColumnMappingId.as_ref(),
+            ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+        ))),
+    }
+}
+
+/// Returns `schema` with the column-mapping identities and Kernel-maintained metadata of every
+/// field.
+///
+/// A field without a column-mapping ID is new: it and its nested fields get fresh IDs and physical
+/// names from `column_ids`. A retained field keeps its identity and takes the current
+/// field's Parquet field ids and nested column-mapping ids, so a caller's copy can neither drop nor
+/// change them. A retained field that omits its `delta.typeChanges` history keeps the current one:
+/// the protocol requires writers to preserve it, and a caller-built schema may not carry it. A
+/// history that differs from the current one is rejected by [`validate_metadata_change`].
+fn assign_field_identities(
+    schema: &StructType,
+    current_fields: &HashMap<i64, &StructField>,
+    column_ids: &mut ColumnIdAllocator,
+) -> KernelResult<StructType> {
+    let mut assigner = IdentityAssigner {
+        current_fields,
+        column_ids,
+    };
+    Ok(assigner.transform_struct(schema)?.into_owned())
+}
+
+struct IdentityAssigner<'b> {
+    current_fields: &'b HashMap<i64, &'b StructField>,
+    column_ids: &'b mut ColumnIdAllocator,
+}
+
+impl<'a> SchemaTransform<'a> for IdentityAssigner<'_> {
+    transform_output_type!(|'a, T| KernelResult<Cow<'a, T>>);
+
+    // `StructType::try_new` rejects duplicate field names, which a caller's unvalidated schema
+    // may contain.
+    fn transform_struct(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        let fields = stype
+            .fields()
+            .map(|field| Ok(self.transform_struct_field(field)?.into_owned()))
+            .collect::<KernelResult<Vec<_>>>()?;
+        Ok(Cow::Owned(StructType::try_new(fields)?))
+    }
+
+    fn transform_struct_field(
+        &mut self,
+        field: &'a StructField,
+    ) -> KernelResult<Cow<'a, StructField>> {
+        // Retained fields skip `ColumnIdAllocator::assign`, which rejects the Kernel-maintained
+        // nested ids they may carry.
+        let Some(id) = field.column_mapping_id() else {
+            return Ok(Cow::Owned(self.column_ids.assign(field)?));
+        };
+        let mut field = self.recurse_into_struct_field(field)?.into_owned();
+        if let Some(current) = self.current_fields.get(&id) {
+            inherit_kernel_managed_metadata(&mut field, current);
+        }
+        Ok(Cow::Owned(field))
+    }
+
+    // Column mapping does not apply to the fields inside variant and file values.
+    fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        Ok(Cow::Borrowed(stype))
+    }
+
+    fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        Ok(Cow::Borrowed(stype))
+    }
+}
+
+/// Copies the Kernel-maintained metadata of `current` onto its retained copy `field`.
+fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructField) {
+    let type_changes = ColumnMetadataKey::TypeChanges.as_ref();
+    if let Some(history) = current.metadata.get(type_changes) {
+        field
+            .metadata
+            .entry(type_changes.into())
+            .or_insert_with(|| history.clone());
+    }
+    let is_derived_id =
+        |key: &str| FieldMetadataKeyKind::of(key) == FieldMetadataKeyKind::DerivedId;
+    field.metadata.retain(|key, _| !is_derived_id(key.as_str()));
+    field.metadata.extend(
+        current
+            .metadata
+            .iter()
+            .filter(|(key, _)| is_derived_id(key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+}
+
+/// Validates a field that is new in the updated schema, including its nested fields.
+fn validate_added_field(field: &StructField, path: &ColumnName) -> KernelResult<()> {
+    validate_new_field(field, path, |nested, name| {
+        require!(
+            nested
+                .get_config_value(&ColumnMetadataKey::CurrentDefault)
+                .is_none(),
+            KernelError::schema(format!("Cannot add field {name} with a default value"))
+        );
+        let managed_key = nested
+            .metadata
+            .keys()
+            .find(|key| FieldMetadataKeyKind::of(key.as_str()).is_forbidden_on_new_field());
+        if let Some(key) = managed_key {
+            return Err(KernelError::schema(format!(
+                "Cannot add field {name} with Kernel-managed metadata '{key}'"
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Validates the changes to a field that exists in both schemas.
+fn validate_field_update(update: &FieldUpdate) -> KernelResult<()> {
+    let path = &update.path;
+    for change in &update.change_types {
+        match change {
+            // Collation annotations are keyed by the field's logical name.
+            FieldChangeType::Renamed
+                if update
+                    .before
+                    .get_config_value(&ColumnMetadataKey::Collations)
+                    .is_some() =>
+            {
+                return Err(KernelError::unsupported(format!(
+                    "Renaming field '{}' with a collation is not supported",
+                    update.before.name()
+                )));
+            }
+            FieldChangeType::Renamed
+            | FieldChangeType::NullabilityLoosened
+            | FieldChangeType::ContainerNullabilityLoosened => {}
+            FieldChangeType::NullabilityTightened
+            | FieldChangeType::ContainerNullabilityTightened => {
+                return Err(KernelError::schema(format!(
+                    "Cannot tighten the nullability of existing field '{path}'"
+                )));
+            }
+            FieldChangeType::TypeChanged => {
+                return Err(KernelError::schema(format!(
+                    "Cannot change the type of existing field '{path}' from {} to {}",
+                    update.before.data_type(),
+                    update.after.data_type()
+                )));
+            }
+            FieldChangeType::MetadataChanged => validate_metadata_change(update)?,
+            FieldChangeType::Moved { from } => {
+                return Err(KernelError::schema(format!(
+                    "Cannot move field from '{from}' to '{path}': fields cannot move to a \
+                     different parent"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects changes to field metadata that the Delta protocol or Kernel interprets, such as
+/// generation expressions, identity, invariants, defaults, and collations. Other metadata, such as
+/// comments, may change freely. Column-mapping metadata is validated by the schema diff.
+fn validate_metadata_change(update: &FieldUpdate) -> KernelResult<()> {
+    let before = &update.before.metadata;
+    let after = &update.after.metadata;
+    let changed_key = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .find(|key| FieldMetadataKeyKind::of(key.as_str()).is_immutable_on_existing_field());
+    match changed_key {
+        Some(key) => Err(KernelError::schema(format!(
+            "Cannot change metadata '{key}' of existing field '{}'",
+            update.path
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Rejects dropping or renaming a partition column, including a rename that only changes case.
+/// Partition columns are recorded by logical name in the metadata, and Kernel resolves them by
+/// exact name, so a rename would orphan the partition values of existing files.
+fn validate_partition_columns_unchanged(
+    metadata: &Metadata,
+    current_schema: &StructType,
+    schema: &StructType,
+) -> KernelResult<()> {
+    for column in metadata.partition_columns() {
+        let Some(current) = current_schema
+            .fields()
+            .find(|field| field.name().eq_ignore_ascii_case(column))
+        else {
+            continue;
+        };
+        // Column mapping is enabled, so a partition field without an ID means a corrupt schema.
+        let id = current.column_mapping_id().ok_or_else(|| {
+            KernelError::invalid_protocol(format!(
+                "Partition column '{column}' has no column mapping id"
+            ))
+        })?;
+        // Compare with the current field's name: the metadata may spell the column in another
+        // case. Matching by ID also rejects dropping the column and re-adding one with the same
+        // name, whose new physical name would orphan the existing partition values.
+        let kept = schema
+            .fields()
+            .any(|field| field.column_mapping_id() == Some(id) && field.name() == current.name());
+        require!(
+            kept,
+            KernelError::schema(format!("Cannot drop or rename partition column '{column}'"))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::schema::{DataType, MetadataValue};
+
+    fn field_with_id(name: &str, id: i64) -> StructField {
+        let mut field = StructField::nullable(name, DataType::STRING);
+        field.metadata.insert(
+            ColumnMetadataKey::ColumnMappingId.as_ref().into(),
+            MetadataValue::Number(id),
+        );
+        field
+    }
+
+    #[rstest::rstest]
+    #[case::unchanged("part", true)]
+    #[case::renamed("partition", false)]
+    fn partition_columns_recorded_in_another_case_are_matched_by_the_field_name(
+        #[case] updated_name: &str,
+        #[case] accepted: bool,
+    ) {
+        let current = StructType::try_new([field_with_id("part", 1)]).unwrap();
+        let updated = StructType::try_new([field_with_id(updated_name, 1)]).unwrap();
+        // The metadata spells the partition column in a different case than the schema.
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            Arc::new(current.clone()),
+            vec!["PART".to_string()],
+            0,
+            HashMap::new(),
+        )
+        .unwrap();
+        let result = validate_partition_columns_unchanged(&metadata, &current, &updated);
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+}

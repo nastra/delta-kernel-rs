@@ -4,13 +4,11 @@
 //! using field IDs as the primary mechanism for identifying fields across schema versions.
 //! Supports nested field comparison within structs, arrays, and maps.
 
-// This module is not used outside the diff subsystem; suppress unused-code warnings.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    ColumnMetadataKey, ColumnName, DataType, MetadataKey, MetadataValue, StructField, StructType,
+    ColumnMetadataKey, ColumnName, DataType, FieldMetadataKeyKind, MetadataKey, MetadataValue,
+    StructField, StructType,
 };
 use crate::expressions::joined_column_name;
 
@@ -23,8 +21,6 @@ pub(crate) struct SchemaDiff {
     pub(crate) removed_fields: Vec<FieldChange>,
     /// Fields that were modified between schemas
     pub(crate) updated_fields: Vec<FieldUpdate>,
-    /// Whether the diff contains breaking changes (computed once during construction)
-    breaking_changes: bool,
 }
 
 /// Represents a field change (added or removed) at any nesting level
@@ -54,25 +50,26 @@ pub(crate) struct FieldUpdate {
 pub(crate) enum FieldChangeType {
     /// Field was renamed (logical name changed, but field ID stayed the same)
     Renamed,
-    /// Field nullability was loosened (non-nullable -> nullable) - safe change
+    /// Field nullability was loosened (non-nullable -> nullable)
     NullabilityLoosened,
-    /// Field nullability was tightened (nullable -> non-nullable) - breaking change
+    /// Field nullability was tightened (nullable -> non-nullable)
     NullabilityTightened,
     /// Field data type was changed
     TypeChanged,
-    /// Field metadata was changed (excluding column mapping metadata)
+    /// Field metadata was changed, excluding column-mapping identity and the IDs derived from it
     MetadataChanged,
-    /// The container nullability was loosened (safe change)
+    /// The container nullability was loosened
     ContainerNullabilityLoosened,
-    /// The container nullability was tightened (breaking change)
+    /// The container nullability was tightened
     ContainerNullabilityTightened,
+    /// Field moved to a different parent, such as into another struct or from a map key to its
+    /// value. `from` is the path of the field in the original schema.
+    Moved { from: ColumnName },
 }
 
 /// Errors that can occur during schema diffing
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SchemaDiffError {
-    #[error("Schema diffing is not yet implemented")]
-    Unsupported,
     #[error("Field at path '{path}' is missing column mapping ID")]
     MissingFieldId { path: ColumnName },
     #[error("Duplicate field ID {id} found at paths '{path1}' and '{path2}'")]
@@ -101,77 +98,6 @@ impl SchemaDiff {
     pub(crate) fn new(before: &StructType, after: &StructType) -> Result<Self, SchemaDiffError> {
         compute_schema_diff(before, after)
     }
-
-    /// Returns true if there are no differences between the schemas
-    pub(crate) fn is_empty(&self) -> bool {
-        self.added_fields.is_empty()
-            && self.removed_fields.is_empty()
-            && self.updated_fields.is_empty()
-    }
-
-    /// Returns the total number of changes
-    pub(crate) fn change_count(&self) -> usize {
-        self.added_fields.len() + self.removed_fields.len() + self.updated_fields.len()
-    }
-
-    /// Returns true if there are any breaking changes (removed fields, type changes, or tightened
-    /// nullability)
-    pub(crate) fn has_breaking_changes(&self) -> bool {
-        self.breaking_changes
-    }
-
-    /// Get all changes (both top-level and nested)
-    pub(crate) fn all_changes(&self) -> (&[FieldChange], &[FieldChange], &[FieldUpdate]) {
-        (
-            &self.added_fields,
-            &self.removed_fields,
-            &self.updated_fields,
-        )
-    }
-
-    /// Get all changes at the top level only (fields with path length of 1)
-    pub(crate) fn top_level_changes(
-        &self,
-    ) -> (Vec<&FieldChange>, Vec<&FieldChange>, Vec<&FieldUpdate>) {
-        let added = self
-            .added_fields
-            .iter()
-            .filter(|f| f.path.path().len() == 1)
-            .collect();
-        let removed = self
-            .removed_fields
-            .iter()
-            .filter(|f| f.path.path().len() == 1)
-            .collect();
-        let updated = self
-            .updated_fields
-            .iter()
-            .filter(|f| f.path.path().len() == 1)
-            .collect();
-        (added, removed, updated)
-    }
-
-    /// Get all changes at nested levels only (fields with path length > 1)
-    pub(crate) fn nested_changes(
-        &self,
-    ) -> (Vec<&FieldChange>, Vec<&FieldChange>, Vec<&FieldUpdate>) {
-        let added = self
-            .added_fields
-            .iter()
-            .filter(|f| f.path.path().len() > 1)
-            .collect();
-        let removed = self
-            .removed_fields
-            .iter()
-            .filter(|f| f.path.path().len() > 1)
-            .collect();
-        let updated = self
-            .updated_fields
-            .iter()
-            .filter(|f| f.path.path().len() > 1)
-            .collect();
-        (added, removed, updated)
-    }
 }
 
 /// Internal representation of a field with its path and ID
@@ -180,6 +106,15 @@ struct FieldWithPath {
     field: StructField,
     path: ColumnName,
     field_id: i64,
+    parent: Option<ParentLocation>,
+}
+
+/// Where a nested field lives: the ID of the nearest enclosing struct field and the array/map
+/// segments (`element`, `key`, `value`) between that field and this field's struct.
+#[derive(Debug, Clone, PartialEq)]
+struct ParentLocation {
+    field_id: i64,
+    container_path: Vec<&'static str>,
 }
 
 /// Computes the difference between two schemas using field IDs for identification
@@ -209,9 +144,9 @@ fn compute_schema_diff(
     // Collect all fields with their paths from both schemas
     let root = ColumnName::default();
     let mut before_fields = Vec::new();
-    collect_all_fields_with_paths(before, &root, &mut before_fields)?;
+    collect_all_fields_with_paths(before, &root, None, &mut before_fields)?;
     let mut after_fields = Vec::new();
-    collect_all_fields_with_paths(after, &root, &mut after_fields)?;
+    collect_all_fields_with_paths(after, &root, None, &mut after_fields)?;
 
     // Build maps by field ID
     let before_by_id = build_field_map_by_id(&before_fields)?;
@@ -271,33 +206,6 @@ fn compute_schema_diff(
     for id in common_ids {
         let before_field_with_path = &before_by_id[&id];
         let after_field_with_path = &after_by_id[&id];
-
-        // Invariant: A field in common_ids must have existed in both schemas, which means
-        // its parent path must also have existed in both schemas. Therefore, neither an
-        // added nor removed ancestor should be a parent of an updated field.
-        #[cfg(debug_assertions)]
-        {
-            let added_paths: HashSet<ColumnName> =
-                added_fields.iter().map(|f| f.path.clone()).collect();
-            let removed_paths: HashSet<ColumnName> =
-                removed_fields.iter().map(|f| f.path.clone()).collect();
-
-            debug_assert!(
-                !has_added_ancestor(&after_field_with_path.path, &added_paths),
-                "Field with ID {} at path '{}' is in common_ids but has an added ancestor. \
-                 This violates the invariant that common fields must have existed in both schemas.",
-                id,
-                after_field_with_path.path
-            );
-            debug_assert!(
-                !has_added_ancestor(&after_field_with_path.path, &removed_paths),
-                "Field with ID {} at path '{}' is in common_ids but has a removed ancestor. \
-                 This violates the invariant that common fields must have existed in both schemas.",
-                id,
-                after_field_with_path.path
-            );
-        }
-
         if let Some(field_update) =
             compute_field_update(before_field_with_path, after_field_with_path)?
         {
@@ -305,46 +213,11 @@ fn compute_schema_diff(
         }
     }
 
-    // Compute whether there are breaking changes
-    let has_breaking_changes =
-        compute_has_breaking_changes(&added_fields, &removed_fields, &updated_fields);
-
     Ok(SchemaDiff {
         added_fields,
         removed_fields,
         updated_fields,
-        breaking_changes: has_breaking_changes,
     })
-}
-
-/// Helper function to check if a change type is breaking
-fn is_breaking_change_type(change_type: &FieldChangeType) -> bool {
-    matches!(
-        change_type,
-        FieldChangeType::TypeChanged
-            | FieldChangeType::NullabilityTightened
-            | FieldChangeType::ContainerNullabilityTightened
-            | FieldChangeType::MetadataChanged
-    )
-}
-
-/// Computes whether the diff contains breaking changes
-fn compute_has_breaking_changes(
-    added_fields: &[FieldChange],
-    _removed_fields: &[FieldChange],
-    updated_fields: &[FieldUpdate],
-) -> bool {
-    // Removed fields are safe - existing data files remain valid, queries referencing
-    // removed fields will fail at query time but data integrity is maintained
-    // Adding a non-nullable (required) field is breaking - existing data won't have values
-    added_fields.iter().any(|add| !add.field.nullable)
-        // Certain update types are breaking (type changes, nullability tightening, etc.)
-        || updated_fields.iter().any(|update| {
-            update
-                .change_types
-                .iter()
-                .any(is_breaking_change_type)
-        })
 }
 
 /// Filters field changes by removing descendants of already-reported ancestors.
@@ -444,15 +317,22 @@ fn validate_physical_name(
 ///
 /// This helper function handles deep nesting like `array<array<struct<...>>>` or
 /// `map<array<struct<...>>, array<struct<...>>>` by recursing through container layers.
+/// `parent` locates `data_type` relative to its nearest enclosing struct field.
 fn collect_fields_from_datatype(
     data_type: &DataType,
     parent_path: &ColumnName,
+    parent: ParentLocation,
     out: &mut Vec<FieldWithPath>,
 ) -> Result<(), SchemaDiffError> {
+    let in_container = |segment: &'static str| {
+        let mut location = parent.clone();
+        location.container_path.push(segment);
+        location
+    };
     match data_type {
         DataType::Struct(struct_type) => {
             // Collect fields from this struct
-            collect_all_fields_with_paths(struct_type, parent_path, out)?;
+            collect_all_fields_with_paths(struct_type, parent_path, Some(parent), out)?;
         }
         DataType::Array(array_type) => {
             // TODO: Add IcebergCompatV2 support - check that array nested field IDs remain stable
@@ -462,7 +342,12 @@ fn collect_fields_from_datatype(
 
             // For arrays, we use "element" as the path segment and recurse into element type
             let element_path = joined_column_name!(parent_path, "element");
-            collect_fields_from_datatype(array_type.element_type(), &element_path, out)?;
+            collect_fields_from_datatype(
+                array_type.element_type(),
+                &element_path,
+                in_container("element"),
+                out,
+            )?;
         }
         DataType::Map(map_type) => {
             // TODO: Add IcebergCompatV2 support - check that map nested field IDs remain stable
@@ -472,10 +357,15 @@ fn collect_fields_from_datatype(
 
             // For maps, we use "key" and "value" as path segments and recurse into both types
             let key_path = joined_column_name!(parent_path, "key");
-            collect_fields_from_datatype(map_type.key_type(), &key_path, out)?;
+            collect_fields_from_datatype(map_type.key_type(), &key_path, in_container("key"), out)?;
 
             let value_path = joined_column_name!(parent_path, "value");
-            collect_fields_from_datatype(map_type.value_type(), &value_path, out)?;
+            collect_fields_from_datatype(
+                map_type.value_type(),
+                &value_path,
+                in_container("value"),
+                out,
+            )?;
         }
         _ => {
             // Primitive types don't have nested fields
@@ -489,6 +379,7 @@ fn collect_fields_from_datatype(
 fn collect_all_fields_with_paths(
     schema: &StructType,
     parent_path: &ColumnName,
+    parent: Option<ParentLocation>,
     out: &mut Vec<FieldWithPath>,
 ) -> Result<(), SchemaDiffError> {
     for field in schema.fields() {
@@ -501,10 +392,15 @@ fn collect_all_fields_with_paths(
             field: field.clone(),
             path: field_path.clone(),
             field_id,
+            parent: parent.clone(),
         });
 
         // Recursively collect nested struct fields from the field's data type
-        collect_fields_from_datatype(field.data_type(), &field_path, out)?;
+        let location = ParentLocation {
+            field_id,
+            container_path: Vec::new(),
+        };
+        collect_fields_from_datatype(field.data_type(), &field_path, location, out)?;
     }
 
     Ok(())
@@ -546,6 +442,12 @@ fn compute_field_update(
 ) -> Result<Option<FieldUpdate>, SchemaDiffError> {
     let mut changes = Vec::new();
 
+    if before.parent != after.parent {
+        changes.push(FieldChangeType::Moved {
+            from: before.path.clone(),
+        });
+    }
+
     // Check for name change (rename)
     if before.field.name() != after.field.name() {
         changes.push(FieldChangeType::Renamed);
@@ -567,7 +469,7 @@ fn compute_field_update(
         after.field.data_type(),
     ));
 
-    // Check for metadata changes (excluding column mapping metadata)
+    // Check for metadata changes, excluding column-mapping identity and derived IDs
     if has_metadata_changes(&before.field, &after.field) {
         changes.push(FieldChangeType::MetadataChanged);
     }
@@ -711,26 +613,21 @@ fn classify_data_type_change(before: &DataType, after: &DataType) -> Vec<FieldCh
     }
 }
 
-/// Checks if two fields have different metadata (excluding column mapping metadata)
+/// Checks if two fields have different metadata, excluding column-mapping identity and the IDs
+/// derived from it
 fn has_metadata_changes(before: &StructField, after: &StructField) -> bool {
     // Instead of returning a HashMap of references, we'll compare directly
     let before_filtered: HashMap<MetadataKey, MetadataValue> = before
         .metadata
         .iter()
-        .filter(|(key, _)| {
-            !key.as_str().starts_with("delta.columnMapping")
-                && !key.as_str().starts_with("parquet.field")
-        })
+        .filter(|(key, _)| !FieldMetadataKeyKind::of(key.as_str()).is_field_identity())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
     let after_filtered: HashMap<MetadataKey, MetadataValue> = after
         .metadata
         .iter()
-        .filter(|(key, _)| {
-            !key.as_str().starts_with("delta.columnMapping")
-                && !key.as_str().starts_with("parquet.field")
-        })
+        .filter(|(key, _)| !FieldMetadataKeyKind::of(key.as_str()).is_field_identity())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
@@ -772,8 +669,9 @@ mod tests {
         };
 
         let diff = SchemaDiff::new(&schema, &schema).unwrap();
-        assert!(diff.is_empty());
-        assert!(!diff.has_breaking_changes());
+        assert!(diff.added_fields.is_empty());
+        assert!(diff.removed_fields.is_empty());
+        assert!(diff.updated_fields.is_empty());
     }
 
     #[test]
@@ -793,7 +691,6 @@ mod tests {
         let diff = SchemaDiff::new(&before, &after).unwrap();
 
         // 1 removed (name), 1 added (email), 1 updated (id)
-        assert_eq!(diff.change_count(), 3);
         assert_eq!(diff.removed_fields.len(), 1);
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.updated_fields.len(), 1);
@@ -816,12 +713,11 @@ mod tests {
         assert_eq!(diff.updated_fields.len(), 0);
         assert_eq!(diff.added_fields[0].path, column_name!("name"));
         assert_eq!(diff.added_fields[0].field.name(), "name");
-        assert!(diff.has_breaking_changes()); // Adding non-nullable field is breaking
     }
 
     #[test]
-    fn test_added_required_field_is_breaking() {
-        // Adding a non-nullable (required) field is breaking
+    fn test_added_required_field_is_reported() {
+        // A non-nullable added field is reported like any other addition
         let before = schema! {
             (create_field_with_id("id", DataType::LONG, false, 1)),
         };
@@ -835,12 +731,11 @@ mod tests {
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
-        assert!(diff.has_breaking_changes());
     }
 
     #[test]
-    fn test_added_nullable_field_is_not_breaking() {
-        // Adding a nullable (optional) field is NOT breaking
+    fn test_added_nullable_field_is_reported() {
+        // A nullable added field is reported as an addition
         let before = schema! {
             (create_field_with_id("id", DataType::LONG, false, 1)),
         };
@@ -854,7 +749,6 @@ mod tests {
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.removed_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
-        assert!(!diff.has_breaking_changes()); // Not breaking
     }
 
     #[test]
@@ -887,7 +781,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::Renamed]
         );
-        assert!(!diff.has_breaking_changes()); // Rename is not breaking
 
         // Test: Physical name changed - INVALID (returns error)
         let before = schema! {
@@ -972,15 +865,11 @@ mod tests {
                 .change_types
                 .contains(&FieldChangeType::MetadataChanged)
         );
-
-        // Breaking because metadata changed (metadata changes can be unsafe, e.g., row tracking)
-        assert!(diff.has_breaking_changes());
     }
 
     #[test]
-    fn test_multiple_with_breaking_change() {
-        // Test that Multiple changes are correctly identified as breaking when they contain
-        // breaking changes
+    fn test_multiple_changes_on_one_field() {
+        // Rename, nullability tightening, and a metadata change on one field are all reported
         let before = schema! {
             (create_field_with_id("user_name", DataType::STRING, true, 1)
                 .add_metadata([("custom", MetadataValue::String("old_value".to_string()))])),
@@ -1012,9 +901,6 @@ mod tests {
                 .change_types
                 .contains(&FieldChangeType::MetadataChanged)
         );
-
-        // Breaking because nullability was tightened
-        assert!(diff.has_breaking_changes());
     }
 
     #[test]
@@ -1038,49 +924,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_top_level_and_nested_change_filters() {
-        // Test that top_level_changes and nested_changes correctly filter by path depth.
-        // This test manually constructs a SchemaDiff to exercise the filtering logic.
-
-        let top_level_field = create_field_with_id("name", DataType::STRING, false, 1);
-        let nested_field = create_field_with_id("street", DataType::STRING, false, 2);
-        let deeply_nested_field = create_field_with_id("city", DataType::STRING, false, 3);
-
-        // Create a diff with mixed top-level and nested changes
-        let diff = SchemaDiff {
-            added_fields: vec![
-                FieldChange {
-                    field: top_level_field.clone(),
-                    path: column_name!("name"), // Top-level (depth 1)
-                },
-                FieldChange {
-                    field: nested_field.clone(),
-                    path: column_name!("address.street"), // Nested (depth 2)
-                },
-            ],
-            removed_fields: vec![FieldChange {
-                field: deeply_nested_field.clone(),
-                path: column_name!("user.address.city"), // Deeply nested (depth 3)
-            }],
-            updated_fields: vec![],
-            breaking_changes: false,
+    /// `m: map<struct, struct>` whose field `x` (id 3) sits in the key or, next to `y` (id 4), in
+    /// the value.
+    fn map_with_inner_field_in(key: bool) -> StructType {
+        let x = create_field_with_id("x", DataType::STRING, true, 3);
+        let y = create_field_with_id("y", DataType::STRING, true, 4);
+        let (key_type, value_type) = if key {
+            (schema! { (x) }, schema! { (y) })
+        } else {
+            (
+                schema! { (create_field_with_id("z", DataType::STRING, true, 5)) },
+                schema! { (y), (x) },
+            )
         };
+        schema! {
+            (create_field_with_id("m", MapType::new(key_type, value_type, true), true, 1)),
+        }
+    }
 
-        // Test top_level_changes - should only return depth 1 fields
-        let (top_added, top_removed, top_updated) = diff.top_level_changes();
-        assert_eq!(top_added.len(), 1);
-        assert_eq!(top_added[0].path, column_name!("name"));
-        assert_eq!(top_removed.len(), 0);
-        assert_eq!(top_updated.len(), 0);
+    #[rstest::rstest]
+    #[case::into_new_parent(
+        schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+        schema! {
+            (create_field_with_id(
+                "s",
+                schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+                true,
+                2,
+            )),
+        },
+        column_name!("x"),
+        column_name!("s.x")
+    )]
+    #[case::out_of_dropped_parent(
+        schema! {
+            (create_field_with_id(
+                "s",
+                schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+                true,
+                2,
+            )),
+        },
+        schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+        column_name!("s.x"),
+        column_name!("x")
+    )]
+    #[case::between_map_key_and_value(
+        map_with_inner_field_in(true),
+        map_with_inner_field_in(false),
+        column_name!("m.key.x"),
+        column_name!("m.value.x")
+    )]
+    fn test_field_moved_to_another_parent_is_reported(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] from: ColumnName,
+        #[case] to: ColumnName,
+    ) {
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        let moved: Vec<_> = diff
+            .updated_fields
+            .iter()
+            .filter(|update| {
+                update
+                    .change_types
+                    .contains(&FieldChangeType::Moved { from: from.clone() })
+            })
+            .collect();
+        assert_eq!(moved.len(), 1, "{diff:?}");
+        assert_eq!(moved[0].path, to);
+    }
 
-        // Test nested_changes - should only return depth > 1 fields
-        let (nested_added, nested_removed, nested_updated) = diff.nested_changes();
-        assert_eq!(nested_added.len(), 1);
-        assert_eq!(nested_added[0].path, column_name!("address.street"));
-        assert_eq!(nested_removed.len(), 1);
-        assert_eq!(nested_removed[0].path, column_name!("user.address.city"));
-        assert_eq!(nested_updated.len(), 0);
+    #[test]
+    fn test_reordered_and_renamed_fields_are_not_moves() {
+        let before = schema! {
+            (create_field_with_id("a", DataType::STRING, true, 1)),
+            (create_field_with_id(
+                "s",
+                schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+                true,
+                2,
+            )),
+        };
+        let after = schema! {
+            (create_field_with_id(
+                "t",
+                schema! { (create_field_with_id("y", DataType::STRING, true, 3)) },
+                true,
+                2,
+            )),
+            (create_field_with_id("a", DataType::STRING, true, 1)),
+        };
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert_eq!(
+            updated_paths(&diff),
+            HashSet::from([column_name!("t"), column_name!("t.y")])
+        );
     }
 
     #[test]
@@ -1121,7 +1060,6 @@ mod tests {
         assert_eq!(diff.updated_fields.len(), 0);
         // The filtered paths would have been: user.name, user.email, user.address,
         // user.address.street, user.address.city
-        assert!(diff.has_breaking_changes()); // Adding non-nullable struct field is breaking
 
         // CASE 2: Removing a parent struct - only parent should be reported, not nested fields
         let diff = SchemaDiff::new(&with_user, &without_user).unwrap();
@@ -1130,7 +1068,6 @@ mod tests {
         assert_eq!(diff.removed_fields[0].path, column_name!("user"));
         assert_eq!(diff.added_fields.len(), 0);
         assert_eq!(diff.updated_fields.len(), 0);
-        assert!(!diff.has_breaking_changes()); // Removing fields is safe
     }
 
     #[test]
@@ -1156,10 +1093,8 @@ mod tests {
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.added_fields[0].path, column_name!("items"));
 
-        let (nested_added, nested_removed, nested_updated) = diff.nested_changes();
-        assert_eq!(nested_added.len(), 0);
-        assert_eq!(nested_removed.len(), 0);
-        assert_eq!(nested_updated.len(), 0);
+        assert!(diff.removed_fields.is_empty());
+        assert!(diff.updated_fields.is_empty());
     }
 
     #[test]
@@ -1214,9 +1149,6 @@ mod tests {
             .filter(|u| u.path.path().len() == 1)
             .collect();
         assert_eq!(top_level_updates.len(), 0);
-
-        // Not a breaking change since it's just a rename and an added nullable field
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
@@ -1249,11 +1181,9 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::TypeChanged]
         );
-        assert!(diff.has_breaking_changes());
 
         // The new nested field should also be reported as added
         assert_eq!(diff.added_fields[0].path, column_name!("data.nested"));
-        assert!(diff.has_breaking_changes());
     }
 
     #[test]
@@ -1310,7 +1240,6 @@ mod tests {
             .filter(|u| u.path == column_name!("items"))
             .collect();
         assert_eq!(array_updates.len(), 0);
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
@@ -1361,11 +1290,6 @@ mod tests {
         assert!(paths.contains(&column_name!("existing")));
         assert!(paths.contains(&column_name!("existing_struct")));
         assert!(paths.contains(&column_name!("existing_struct.new_name")));
-
-        // Added a non-nullable struct "new_struct"
-        assert!(diff.has_breaking_changes());
-
-        // nested_field should NOT appear as added since new_struct is its ancestor
     }
 
     #[test]
@@ -1401,7 +1325,6 @@ mod tests {
         let update = &diff.updated_fields[0];
         assert_eq!(update.path, column_name!("user.full_name"));
         assert_eq!(update.change_types, vec![FieldChangeType::Renamed]);
-        assert!(!diff.has_breaking_changes()); // Rename is not breaking
     }
 
     #[test]
@@ -1438,7 +1361,6 @@ mod tests {
         let added = &diff.added_fields[0];
         assert_eq!(added.path, column_name!("user.age"));
         assert_eq!(added.field.name(), "age");
-        assert!(!diff.has_breaking_changes()); // Adding nullable field is not breaking
     }
 
     #[test]
@@ -1527,17 +1449,12 @@ mod tests {
 
         let diff = SchemaDiff::new(&before, &after).unwrap();
 
-        let (top_added, _, top_updated) = diff.top_level_changes();
-        let (nested_added, _, nested_updated) = diff.nested_changes();
-
-        assert_eq!(top_added.len(), 0);
-        assert_eq!(top_updated.len(), 1);
-        assert_eq!(top_updated[0].path, column_name!("renamed_top"));
-
-        assert_eq!(nested_added.len(), 1);
-        assert_eq!(nested_added[0].path, column_name!("user.age"));
-        assert_eq!(nested_updated.len(), 1);
-        assert_eq!(nested_updated[0].path, column_name!("user.full_name"));
+        assert_eq!(diff.added_fields.len(), 1);
+        assert_eq!(diff.added_fields[0].path, column_name!("user.age"));
+        assert_eq!(
+            updated_paths(&diff),
+            HashSet::from([column_name!("renamed_top"), column_name!("user.full_name")])
+        );
     }
 
     #[test]
@@ -1652,8 +1569,6 @@ mod tests {
         let update = &diff.updated_fields[0];
         assert_eq!(update.path, column_name!("items.element.title"));
         assert_eq!(update.change_types, vec![FieldChangeType::Renamed]);
-
-        assert!(!diff.has_breaking_changes()); // Removal is safe, rename is safe
     }
 
     #[test]
@@ -1690,8 +1605,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::TypeChanged]
         );
-
-        assert!(diff.has_breaking_changes()); // Type change is breaking
     }
 
     #[test]
@@ -1715,13 +1628,12 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::TypeChanged]
         );
-        assert!(diff.has_breaking_changes()); // Type change is breaking
     }
 
     #[test]
     fn test_nested_array_nullability_loosened() {
         // Test: array<array<int> not null> -> array<array<int>>
-        // Outer array element nullability loosened (safe change)
+        // Outer array element nullability loosened
         let before = schema! {
             (create_field_with_id(
                 "matrix",
@@ -1756,13 +1668,12 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityLoosened]
         );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
 
     #[test]
     fn test_nested_array_nullability_tightened() {
         // Test: array<array<int>> -> array<array<int> not null>
-        // Outer array element nullability tightened (breaking change)
+        // Outer array element nullability tightened
         let before = schema! {
             (create_field_with_id(
                 "matrix",
@@ -1797,13 +1708,12 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
 
     #[test]
     fn test_nested_array_inner_nullability_loosened() {
         // Test: array<array<int not null>> -> array<array<int>>
-        // Inner array element nullability loosened (safe change)
+        // Inner array element nullability loosened
         let before = schema! {
             (create_field_with_id(
                 "matrix",
@@ -1838,13 +1748,12 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityLoosened]
         );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
 
     #[test]
     fn test_nested_array_inner_nullability_tightened() {
         // Test: array<array<int>> -> array<array<int not null>>
-        // Inner array element nullability tightened (breaking change)
+        // Inner array element nullability tightened
         let before = schema! {
             (create_field_with_id(
                 "matrix",
@@ -1879,7 +1788,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
 
     #[test]
@@ -1913,7 +1821,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityLoosened]
         );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
 
     #[test]
@@ -1946,7 +1853,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
     #[test]
     fn test_map_value_struct_field_changes() {
@@ -2006,14 +1912,12 @@ mod tests {
         let update = &diff.updated_fields[0];
         assert_eq!(update.path, column_name!("lookup.value.count"));
         assert_eq!(update.change_types, vec![FieldChangeType::Renamed]);
-
-        assert!(!diff.has_breaking_changes()); // Removal is safe, rename is safe
     }
 
     #[test]
     fn test_array_struct_element_nullability_loosened() {
         // Test: array<struct<name: string> not null> -> array<struct<name: string>>
-        // Struct element nullability loosened (safe change)
+        // Struct element nullability loosened
         let before = schema! {
             (create_field_with_id(
                 "items",
@@ -2052,7 +1956,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityLoosened]
         );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
     }
 
     #[test]
@@ -2093,13 +1996,12 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityLoosened]
         );
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
     fn test_array_struct_element_nullability_tightened() {
         // Test: array<struct<name: string>> -> array<struct<name: string> not null>
-        // Struct element nullability tightened (breaking change)
+        // Struct element nullability tightened
         let before = schema! {
             (create_field_with_id(
                 "items",
@@ -2138,7 +2040,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
     }
 
     #[test]
@@ -2179,7 +2080,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
-        assert!(diff.has_breaking_changes());
     }
 
     #[test]
@@ -2216,7 +2116,6 @@ mod tests {
         let change_types = &diff.updated_fields[0].change_types;
         assert!(change_types.contains(&FieldChangeType::TypeChanged));
         assert!(change_types.contains(&FieldChangeType::ContainerNullabilityLoosened));
-        assert!(diff.has_breaking_changes()); // Type change is breaking
     }
 
     #[test]
@@ -2372,7 +2271,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::Renamed]
         );
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
@@ -2449,7 +2347,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::Renamed]
         );
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
@@ -2509,7 +2406,6 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::Renamed]
         );
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
@@ -2584,7 +2480,6 @@ mod tests {
         assert!(paths.contains(&column_name!(
             "complex_map.value.element.renamed_value_field"
         )));
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
@@ -2669,12 +2564,10 @@ mod tests {
         assert!(paths.contains(&column_name!("nested_maps.key.renamed_outer_key")));
         assert!(paths.contains(&column_name!("nested_maps.value.key.renamed_inner_key")));
         assert!(paths.contains(&column_name!("nested_maps.value.value.renamed_data")));
-
-        assert!(!diff.has_breaking_changes());
     }
 
     #[test]
-    fn test_deeply_nested_nullability_tightening_is_breaking() {
+    fn test_deeply_nested_nullability_tightening_is_reported() {
         // array<struct<items: array<struct<value int nullable>>>> -> array<struct<items:
         // array<struct<value int not null>>>>
         let before = schema! {
@@ -2711,7 +2604,7 @@ mod tests {
                             "items",
                             ArrayType::new(
                                 schema! {
-                                    // Non-nullable now - BREAKING!
+                                    // Non-nullable now
                                     (create_field_with_id(
                                         "value",
                                         DataType::INTEGER,
@@ -2745,11 +2638,10 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::NullabilityTightened]
         );
-        assert!(diff.has_breaking_changes());
     }
 
     #[test]
-    fn test_deeply_nested_container_nullability_tightening_is_breaking() {
+    fn test_deeply_nested_container_nullability_tightening_is_reported() {
         // array<struct<items: array<struct<value int> nullable>>> -> array<struct<items:
         // array<struct<value int> not null>>>
         let before = schema! {
@@ -2787,7 +2679,7 @@ mod tests {
                                 schema! {
                                     (create_field_with_id("value", DataType::INTEGER, false, 3)),
                                 },
-                                false, // Array elements now non-nullable - BREAKING!
+                                false, // Array elements now non-nullable
                             ),
                             false,
                             2,
@@ -2813,6 +2705,5 @@ mod tests {
             diff.updated_fields[0].change_types,
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
-        assert!(diff.has_breaking_changes());
     }
 }

@@ -42,9 +42,9 @@ For a rewrite that preserves logical data, select the data operation, such as
 `UpdateTableOperation::Optimize`, and pass `false` to `update_table()`.
 
 > [!NOTE]
-> The supported operations are adding columns and making columns nullable. Other schema operations
-> (drop column, rename, type changes) are not yet available through the
-> transaction builder.
+> The incremental operations are adding columns and making columns nullable. To drop, rename, or
+> reorder columns on a column-mapping table, supply the complete schema instead. See
+> [Replacing the schema](#replacing-the-schema). Changing a column's type is not supported.
 
 ## Adding a column
 
@@ -107,7 +107,7 @@ error and no commit is attempted.
 | Rule | Why |
 |------|-----|
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
-| The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. Only the added field itself is checked. |
+| The field and every field nested in it must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
 | A top-level field name must not equal a configured materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |
@@ -191,6 +191,39 @@ let result = snapshot
 
 You can combine property updates with schema operations in one `ALTER TABLE` commit, or set
 properties on a data-changing write.
+
+## Replacing the schema
+
+On a table with column mapping enabled, `with_updated_schema()` replaces the schema with the
+complete schema you supply. To create such a table, set `delta.columnMapping.mode` to `name` or
+`id` (see [Table-property-derived](./create_table.md#table-property-derived) features). Column
+mapping gives every column a stable ID and physical name, so Kernel can tell a renamed column from
+a dropped one. Tables with CHECK constraints, `icebergCompatV2` or `icebergCompatV3`,
+`allowColumnDefaults`, or generated columns are rejected. Start from
+`snapshot.schema()` and edit it. Keep each retained field's metadata, which carries its
+column-mapping ID. A field without that metadata is new, and omitting a field drops it.
+
+```rust,ignore
+let schema = snapshot.schema();
+let field = |name: &str| {
+    schema.field(name).cloned().ok_or_else(|| KernelError::missing_column(name))
+};
+// Drop `city`, rename `name` to `full_name`, and add a nullable `country` column.
+let updated = StructType::try_new([
+    field("name")?.with_name("full_name"),
+    field("age")?,
+    StructField::nullable("country", DataType::STRING),
+])?;
+let result = snapshot
+    .update_table(UpdateTableOperation::AlterTable, "my-app/1.0", /* data_change */ false)
+    .with_updated_schema(Arc::new(updated))
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?;
+```
+
+Renamed and reordered columns keep their physical names, so existing data files still read
+correctly. For the supported changes and the rules `build()` enforces,
+see the [`with_updated_schema` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html#method.with_updated_schema).
 
 ## Evolving a schema while writing
 

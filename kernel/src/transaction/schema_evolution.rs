@@ -1,7 +1,6 @@
 //! This module defines the [`SchemaOperation`] enum and functions that validate and
 //! apply schema changes to produce an evolved schema.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
@@ -14,13 +13,12 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
-    schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    ColumnIdAllocator, ColumnMappingMode, TableFeature, schema_has_column_mapping_metadata,
+    strip_stray_column_mapping_metadata, validate_max_column_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
-use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::utils::FoldWithOption as _;
+use crate::transforms::{SchemaTransform, for_each_column_field_in, transform_output_type};
+use crate::utils::{FoldWithOption as _, require};
 
 /// A schema evolution operation to be applied to a table.
 ///
@@ -35,7 +33,8 @@ pub(crate) enum SchemaOperation {
     AddColumn {
         /// Receiving struct; `None` selects the root schema.
         parent: Option<ColumnName>,
-        /// The nullable, non-metadata field to add.
+        /// The field to add. It and every field nested in it must be nullable, and it must not
+        /// be a metadata column.
         field: StructField,
     },
     /// Change a column's nullability from NOT NULL to nullable.
@@ -71,6 +70,7 @@ fn add_field(parent: &mut StructType, field: StructField, parent_path: String) -
     Ok(())
 }
 
+// Unlike `for_each_column_field_in`, this also visits the fields inside variant and file values.
 struct AddedFieldMetadataValidator;
 
 impl<'a> SchemaTransform<'a> for AddedFieldMetadataValidator {
@@ -94,6 +94,35 @@ impl<'a> SchemaTransform<'a> for AddedFieldMetadataValidator {
 
 fn reject_generated_or_identity_metadata(field: &StructField) -> KernelResult<()> {
     AddedFieldMetadataValidator.transform_struct_field(field)
+}
+
+/// Validates a field that a schema change adds at `path`, including its nested fields.
+///
+/// Existing data files do not contain the field, so readers must be able to return NULL for it and
+/// every field nested in it. `extra` applies further rules to each of these fields; it receives
+/// the field and its name for error messages.
+pub(crate) fn validate_new_field(
+    field: &StructField,
+    path: &ColumnName,
+    mut extra: impl FnMut(&StructField, &str) -> KernelResult<()>,
+) -> KernelResult<()> {
+    reject_generated_or_identity_metadata(field)?;
+    reject_metadata_columns(field)?;
+    for_each_column_field_in(field, |nested| {
+        // `for_each_column_field_in` passes `field` itself first.
+        let name = if std::ptr::eq(nested, field) {
+            format!("'{path}'")
+        } else {
+            format!("'{}' under '{path}'", nested.name())
+        };
+        require!(
+            nested.is_nullable(),
+            KernelError::schema(format!(
+                "Cannot add non-nullable field {name}: existing data files do not contain it"
+            ))
+        );
+        extra(nested, &name)
+    })
 }
 
 fn set_field_nullable(parent: &mut StructType, name: &str) -> KernelResult<()> {
@@ -133,73 +162,34 @@ pub(crate) fn apply_schema_operations(
     current_max_column_id: Option<i64>,
     cdf_enabled: bool,
 ) -> KernelResult<SchemaEvolutionResult> {
-    let cm_enabled = column_mapping_mode != ColumnMappingMode::None;
-
-    // Reject a persisted seed that already violates the protocol's 32-bit non-negative bound
-    // before it propagates into the allocator. A negative or above-i32::MAX seed almost
-    // certainly indicates a non-conforming writer; bail out rather than silently letting the
-    // allocator either trip the per-field validator on every preserved sibling or produce
-    // out-of-range fresh ids.
-    if let Some(seed) = current_max_column_id {
-        validate_column_mapping_id(seed).map_err(|e| {
-            KernelError::invalid_protocol(format!(
-                "Table property `delta.columnMapping.maxColumnId`: {e}"
-            ))
-        })?;
-    }
-
-    // When column mapping is enabled and the property is set, defensively take the max with
-    // the schema's actual max in case a non-conforming writer left the property stale.
-    let mut max_id = if cm_enabled {
-        current_max_column_id.map(|cfg| cfg.max(find_max_column_id_in_schema(&schema).unwrap_or(0)))
+    // Only column-mapping tables assign IDs. The property is still validated on other tables,
+    // where an out-of-range value indicates a non-conforming writer.
+    let mut column_ids = if column_mapping_mode == ColumnMappingMode::None {
+        validate_max_column_id(current_max_column_id)?;
+        None
     } else {
-        current_max_column_id
+        Some(ColumnIdAllocator::try_new(current_max_column_id, &schema)?)
     };
 
     for op in operations {
         let mut root = DataType::from(schema);
         match op {
             SchemaOperation::AddColumn { parent, field } => {
-                reject_generated_or_identity_metadata(&field)?;
-                if field.is_metadata_column() {
-                    return Err(KernelError::schema(format!(
-                        "Cannot add column '{}': metadata columns are not allowed in a table schema",
-                        field.name()
-                    )));
-                }
-                if !matches!(field.data_type, DataType::Primitive(_)) {
-                    StructType::ensure_no_metadata_columns_in_field(&field)?;
-                }
-                // Validate field is nullable (Delta protocol requires added columns to be
-                // nullable so existing data files can return NULL for the new column)
-                // NOTE: non-nullable columns depend on invariants feature
-                if !field.is_nullable() {
-                    return Err(KernelError::schema(format!(
-                        "Cannot add non-nullable column '{}'. Added columns must be nullable \
-                         because existing data files do not contain this column.",
-                        field.name()
-                    )));
-                }
+                let parent_path = parent.as_ref().map_or(&[][..], ColumnName::path);
+                let field_path = parent_path.iter().chain([field.name()]).cloned();
+                validate_new_field(&field, &ColumnName::new(field_path), |_, _| Ok(()))?;
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
-                let field = if cm_enabled {
-                    let id = max_id.as_mut().ok_or_else(|| {
-                        KernelError::invalid_protocol(
-                            "Column mapping is enabled but delta.columnMapping.maxColumnId \
-                             is not set in table properties",
-                        )
-                    })?;
+                let field = match column_ids.as_mut() {
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
-                    try_assign_flat_column_mapping_info(&field, id)?
-                } else {
+                    Some(column_ids) => column_ids.assign(&field)?,
                     // `evolve_metadata` strips column-mapping annotations introduced into a
                     // mapping-disabled table whose original schema had none. Existing residual
                     // annotations are preserved.
-                    field
+                    None => field,
                 };
-                let parent_path = parent.as_ref().map_or(&[][..], ColumnName::path);
                 add_field(
                     root.struct_at_path(parent_path)?,
                     field,
@@ -227,17 +217,7 @@ pub(crate) fn apply_schema_operations(
 
     validate_schema(&schema, column_mapping_mode, cdf_enabled)?;
 
-    // `max_id` is only ever incremented by `try_assign_flat_column_mapping_info`. If it grew,
-    // the new value must be persisted; if it went backwards, that's a bug.
-    let new_max_column_id = match max_id.cmp(&current_max_column_id) {
-        Ordering::Greater => max_id,
-        Ordering::Equal => None,
-        Ordering::Less => {
-            return Err(KernelError::internal_error(
-                "max column ID went backwards during schema evolution",
-            ));
-        }
-    };
+    let new_max_column_id = column_ids.as_ref().and_then(ColumnIdAllocator::grown);
     Ok(SchemaEvolutionResult {
         schema: schema.into(),
         new_max_column_id,
@@ -287,15 +267,34 @@ pub(crate) fn evolve_metadata(
         evolved_schema
     };
 
-    let evolved_metadata = table_config
+    metadata_with_schema(table_config, evolved_schema, new_max_column_id)
+}
+
+/// Returns the table metadata with `schema`, and with `delta.columnMapping.maxColumnId` set to
+/// `new_max_column_id` if it is `Some`.
+pub(crate) fn metadata_with_schema(
+    table_config: &TableConfiguration,
+    schema: SchemaRef,
+    new_max_column_id: Option<i64>,
+) -> KernelResult<Metadata> {
+    Ok(table_config
         .metadata()
         .clone()
-        .with_schema(evolved_schema)?
-        .fold_with(new_max_column_id, |evolved_metadata, id| {
-            evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
-        });
+        .with_schema(schema)?
+        .fold_with(new_max_column_id, |metadata, id| {
+            metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
+        }))
+}
 
-    Ok(evolved_metadata)
+/// Rejects a field that is or contains a metadata column.
+pub(crate) fn reject_metadata_columns(field: &StructField) -> KernelResult<()> {
+    if field.is_metadata_column() {
+        return Err(KernelError::schema(format!(
+            "Column '{}' is a metadata column; metadata columns are not allowed in a table schema",
+            field.name()
+        )));
+    }
+    StructType::ensure_no_metadata_columns_in_field(field)
 }
 
 #[cfg(test)]
@@ -310,6 +309,7 @@ mod tests {
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue,
         StructField, StructType, schema,
     };
+    use crate::table_features::find_max_column_id_in_schema;
 
     fn simple_schema() -> StructType {
         schema! {
@@ -397,6 +397,55 @@ mod tests {
         "already exists"
     )]
     #[case::non_nullable(simple_schema(), vec![add_col("age", false)], "non-nullable")]
+    #[case::nested_non_nullable(
+        simple_schema(),
+        vec![SchemaOperation::add_column(
+            None,
+            StructField::nullable(
+                "addr",
+                StructType::try_new([StructField::not_null("city", DataType::STRING)]).unwrap(),
+            ),
+        )],
+        "Cannot add non-nullable field 'city' under 'addr'"
+    )]
+    #[case::non_nullable_in_array_element(
+        simple_schema(),
+        vec![SchemaOperation::add_column(
+            None,
+            StructField::nullable(
+                "tags",
+                ArrayType::new(
+                    StructType::try_new([StructField::not_null("label", DataType::STRING)])
+                        .unwrap(),
+                    true,
+                ),
+            ),
+        )],
+        "Cannot add non-nullable field 'label' under 'tags'"
+    )]
+    #[case::non_nullable_in_map_value(
+        simple_schema(),
+        vec![SchemaOperation::add_column(
+            None,
+            StructField::nullable(
+                "attrs",
+                MapType::new(
+                    DataType::STRING,
+                    StructType::try_new([StructField::not_null("v", DataType::INTEGER)]).unwrap(),
+                    true,
+                ),
+            ),
+        )],
+        "Cannot add non-nullable field 'v' under 'attrs'"
+    )]
+    #[case::non_nullable_in_nested_parent(
+        nested_schema(),
+        vec![SchemaOperation::add_column(
+            column_name!("address"),
+            StructField::not_null("zip", DataType::STRING),
+        )],
+        "Cannot add non-nullable field 'address.zip'"
+    )]
     #[case::invalid_parquet_char(
         simple_schema(),
         vec![add_col("foo,bar", true)],
@@ -1043,7 +1092,10 @@ mod tests {
     #[case::above_protocol_max(i32::MAX as i64 + 1)]
     #[case::i64_max(i64::MAX)]
     #[case::negative(-1)]
-    fn alter_with_out_of_range_persisted_max_column_id_is_rejected(#[case] seed: i64) {
+    fn alter_with_out_of_range_persisted_max_column_id_is_rejected(
+        #[case] seed: i64,
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::None)] mode: ColumnMappingMode,
+    ) {
         let ops = vec![SchemaOperation::add_column(
             None,
             StructField::nullable("anything", DataType::INTEGER),
@@ -1051,7 +1103,7 @@ mod tests {
         let err = apply_schema_operations(
             simple_schema(),
             ops,
-            ColumnMappingMode::Name,
+            mode,
             Some(seed),
             false, /* cdf_enabled */
         )

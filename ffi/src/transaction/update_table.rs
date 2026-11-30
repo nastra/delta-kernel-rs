@@ -300,6 +300,8 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata(
 
 /// Adds a nullable top-level field described by a single-field engine schema.
 ///
+/// See `UpdateTableTransactionBuilder::add_column` for the validation rules.
+///
 /// # Safety
 ///
 /// All handles and `field` must be valid. This call borrows `engine` and `field` and
@@ -317,6 +319,8 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column(
 }
 
 /// Adds a nullable field beneath a nested parent path.
+///
+/// See `UpdateTableTransactionBuilder::add_column_at` for the validation rules.
 ///
 /// # Safety
 ///
@@ -354,6 +358,30 @@ pub unsafe extern "C" fn update_table_txn_builder_set_nullable(
     let engine = unsafe { engine.as_ref() };
     let result = unsafe { column.try_to_column_name() }
         .map(|column| Box::new(builder.set_nullable(column)).into());
+    unsafe { result.into_extern_result(&engine) }
+}
+
+/// Replaces the table schema with `schema`, the complete desired schema.
+///
+/// Fields are identified by column mapping: keep each retained field's `delta.columnMapping.id`
+/// and `delta.columnMapping.physicalName` from the snapshot schema. A field without them is new,
+/// so a retained field that loses both is dropped and re-added, orphaning its existing data. See
+/// `UpdateTableTransactionBuilder::with_updated_schema` for the supported changes.
+///
+/// # Safety
+///
+/// All handles and `schema` must be valid. This call borrows `engine` and `schema` and
+/// unconditionally consumes `builder`, including on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn update_table_txn_builder_with_updated_schema(
+    builder: Handle<ExclusiveUpdateTableTransactionBuilder>,
+    schema: &EngineSchema,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
+    let builder = unsafe { *builder.into_inner() };
+    let engine = unsafe { engine.as_ref() };
+    let result = decode_engine_schema(schema)
+        .map(|schema| Box::new(builder.with_updated_schema(Arc::new(schema))).into());
     unsafe { result.into_extern_result(&engine) }
 }
 
