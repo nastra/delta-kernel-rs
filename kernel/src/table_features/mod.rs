@@ -1066,14 +1066,11 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
-/// Adds to `reader_features` and `writer_features` the features that the data types and annotations
-/// anywhere in `schema` (nested structs, arrays, and maps included) require: `variantType`,
-/// `fileType-preview`, `timestampNtz`, and `collations`.
+/// Adds to `reader_features` and `writer_features` every feature that a data type or field
+/// annotation anywhere in `schema` (nested structs, arrays, and maps included) requires.
 ///
 /// The stable `fileType` feature is deliberately not written: the protocol change is still only
 /// proposed, and a stable feature name is permanent once it is in a table's protocol.
-///
-/// `invariants` is not derived here: CREATE TABLE enables it separately for non-null columns.
 pub(crate) fn add_schema_required_features(
     schema: &Schema,
     reader_features: &mut Vec<TableFeature>,

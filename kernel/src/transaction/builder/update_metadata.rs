@@ -31,22 +31,19 @@ pub(super) struct PreparedUpdateTableMetadata {
 ///
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
 /// applied. The result retains every protocol feature of `read_config` and adds the features that
-/// the data types and annotations of the final schema require (see
-/// [`add_schema_required_features`]), plus `columnMapping` when name mode is enabled. Non-null
-/// fields do not add `invariants`. The protocol changes only when a feature is added.
+/// the final schema requires (see [`add_schema_required_features`]), plus `columnMapping` when name
+/// mode is enabled. Non-null fields do not add `invariants`. The protocol changes only when a
+/// feature is added.
 ///
-/// Supported transitions from `read_config`:
-/// - The column mapping mode may only change from `none` to `name`, and not together with a schema
-///   change. Enabling `name` assigns ids to the existing fields and uses their current names as
-///   physical names, since the existing data files were written with those names.
-/// - Row tracking and `icebergCompatV3` cannot be enabled or disabled.
-/// - When column mapping and IcebergCompat V2 or V3 are enabled on `read_config` (column mapping
-///   also when this update enables it), array and map slots without
-///   `delta.columnMapping.nested.ids` are assigned ids.
+/// [`validate_transitions`] rejects the configuration changes Java Kernel rejects. Callers cannot
+/// reach these checks yet: the update property registry rejects the column-mapping, row-tracking
+/// and IcebergCompat keys before this runs. Enabling `name` mode uses each field's current name as
+/// its physical name, since the existing data files were written with those names.
 ///
-/// The final configuration must pass the write-time checks CREATE TABLE also runs (Kernel write
-/// support, IcebergCompat, UniForm, and row-tracking column names), and an `icebergCompatV2` table
-/// must not support `deletionVectors`.
+/// On a column-mapped table with IcebergCompat V2 or V3 enabled, array and map slots without
+/// `delta.columnMapping.nested.ids` are assigned ids.
+///
+/// The final configuration is checked by [`validate_final_configuration`].
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
     requested: Metadata,
@@ -131,7 +128,9 @@ pub(super) fn prepare_update_table_metadata(
     })
 }
 
-/// Rejects configuration transitions that Kernel does not support on existing tables.
+/// Rejects configuration transitions that Kernel does not support on existing tables: the column
+/// mapping mode may only change from `none` to `name`, and not together with a schema change, and
+/// row tracking and `icebergCompatV3` cannot be enabled or disabled.
 fn validate_transitions(
     read_config: &TableConfiguration,
     new_configuration: &HashMap<String, String>,
@@ -177,8 +176,7 @@ fn validate_transitions(
     }
 }
 
-/// Validates the configuration an update commits: the checks CREATE TABLE also runs, plus the
-/// rejection of `deletionVectors` support on `icebergCompatV2` tables.
+/// Runs [`validate_metadata_for_write`] and [`check_no_deletion_vectors_support`].
 fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
     validate_metadata_for_write(table_config)?;
     // Not part of `validate_metadata_for_write`: CREATE TABLE still accepts supported but inactive
