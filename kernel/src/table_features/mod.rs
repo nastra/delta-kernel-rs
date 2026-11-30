@@ -1065,13 +1065,16 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
+/// Returns `true` if a schema contains a given type or annotation.
+type SchemaPredicate = fn(&Schema) -> bool;
+
 /// Each schema predicate paired with the feature a schema that matches it requires. Nested
 /// structs, arrays, and maps count. `TableConfiguration::try_new` rejects a schema that matches a
 /// predicate when the protocol supports neither form of its feature.
 ///
 /// The stable `fileType` feature is deliberately not written: the protocol change is still only
 /// proposed, and a stable feature name is permanent once it is in a table's protocol.
-pub(crate) const SCHEMA_REQUIRED_FEATURES: [(fn(&Schema) -> bool, TableFeature); 4] = [
+pub(crate) const SCHEMA_REQUIRED_FEATURES: [(SchemaPredicate, TableFeature); 4] = [
     (schema_contains_variant_type, TableFeature::VariantType),
     (schema_contains_file_type, TableFeature::FileTypePreview),
     (
