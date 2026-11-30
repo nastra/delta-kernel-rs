@@ -14,9 +14,9 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
+    ColumnMappingMode, TableFeature, max_column_id_seed, missing_max_column_id,
     schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    try_assign_flat_column_mapping_info, validate_max_column_id_property,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -289,31 +289,6 @@ pub(crate) fn metadata_with_schema(
         }))
 }
 
-/// Rejects a persisted `delta.columnMapping.maxColumnId` outside the protocol's 32-bit
-/// non-negative range, which indicates a non-conforming writer.
-pub(crate) fn validate_max_column_id_property(id: i64) -> KernelResult<()> {
-    validate_column_mapping_id(id).map_err(|e| {
-        KernelError::invalid_protocol(format!(
-            "Table property `delta.columnMapping.maxColumnId`: {e}"
-        ))
-    })
-}
-
-/// The error for a column-mapping table without `delta.columnMapping.maxColumnId`.
-pub(crate) fn missing_max_column_id() -> KernelError {
-    KernelError::invalid_protocol(
-        "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in table \
-         properties",
-    )
-}
-
-/// Returns the largest column-mapping ID that existing or dropped fields may use: the configured
-/// `delta.columnMapping.maxColumnId`, raised to the largest ID in `schema` in case a
-/// non-conforming writer left the property stale. New fields get IDs above it.
-pub(crate) fn max_column_id_seed(configured: i64, schema: &StructType) -> i64 {
-    configured.max(find_max_column_id_in_schema(schema).unwrap_or(0))
-}
-
 /// Rejects a field that is or contains a metadata column.
 pub(crate) fn reject_metadata_columns(field: &StructField) -> KernelResult<()> {
     if field.is_metadata_column() {
@@ -337,6 +312,7 @@ mod tests {
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue,
         StructField, StructType, schema,
     };
+    use crate::table_features::find_max_column_id_in_schema;
 
     fn simple_schema() -> StructType {
         schema! {

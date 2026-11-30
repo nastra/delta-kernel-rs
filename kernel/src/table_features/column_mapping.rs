@@ -59,6 +59,31 @@ pub(crate) fn validate_column_mapping_id(id: i64) -> KernelResult<()> {
     )))
 }
 
+/// Rejects a persisted `delta.columnMapping.maxColumnId` outside the protocol's 32-bit
+/// non-negative range, which indicates a non-conforming writer.
+pub(crate) fn validate_max_column_id_property(id: i64) -> KernelResult<()> {
+    validate_column_mapping_id(id).map_err(|e| {
+        KernelError::invalid_protocol(format!(
+            "Table property `delta.columnMapping.maxColumnId`: {e}"
+        ))
+    })
+}
+
+/// The error for a column-mapping table without `delta.columnMapping.maxColumnId`.
+pub(crate) fn missing_max_column_id() -> KernelError {
+    KernelError::invalid_protocol(
+        "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in table \
+         properties",
+    )
+}
+
+/// Returns the largest column-mapping ID that existing or dropped fields may use: the configured
+/// `delta.columnMapping.maxColumnId`, raised to the largest ID in `schema` in case a
+/// non-conforming writer left the property stale. New fields get IDs above it.
+pub(crate) fn max_column_id_seed(configured: i64, schema: &StructType) -> i64 {
+    configured.max(find_max_column_id_in_schema(schema).unwrap_or(0))
+}
+
 /// Determine the column mapping mode for a table based on the [`Protocol`] and [`TableProperties`]
 pub(crate) fn column_mapping_mode(
     protocol: &Protocol,

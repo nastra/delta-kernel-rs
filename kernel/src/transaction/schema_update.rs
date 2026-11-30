@@ -16,13 +16,12 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, physical_to_logical_column_name_and_type,
-    try_assign_flat_column_mapping_info,
+    ColumnMappingMode, TableFeature, max_column_id_seed, missing_max_column_id,
+    physical_to_logical_column_name_and_type, try_assign_flat_column_mapping_info,
+    validate_max_column_id_property,
 };
 use crate::transaction::schema_evolution::{
-    max_column_id_seed, metadata_with_schema, missing_max_column_id,
-    reject_generated_or_identity_metadata, reject_metadata_columns,
-    validate_max_column_id_property,
+    metadata_with_schema, reject_generated_or_identity_metadata, reject_metadata_columns,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
