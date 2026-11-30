@@ -924,7 +924,7 @@ fn collated_string_field(name: &str) -> StructField {
 /// An update on a legacy reader 1 / writer 2 table commits a writer 7 protocol that keeps the
 /// features writer 2 implies. A writer-only feature keeps reader version 1 without reader features;
 /// a reader-writer feature moves it to reader version 3. The protocol must survive a checkpoint and
-/// a reload.
+/// a reload, and time travel to version 0 must still read the legacy protocol.
 #[rstest]
 #[case::writer_only_feature(
     collated_string_field("added"),
@@ -984,6 +984,12 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
         reloaded.schema().field("added").unwrap().data_type(),
         &added_type
     );
+    let original = Snapshot::builder_for(&table_path)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    let original_protocol = original.table_configuration().protocol();
+    assert_eq!(original_protocol.min_reader_version(), 1);
+    assert_eq!(original_protocol.min_writer_version(), 2);
     Ok(())
 }
 
