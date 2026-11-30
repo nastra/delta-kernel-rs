@@ -40,6 +40,13 @@ fn flat_schema() -> SchemaRef {
     }
 }
 
+fn file_schema() -> SchemaRef {
+    Arc::new(with_fields([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("f", DataType::file_type()),
+    ]))
+}
+
 fn nested_schema() -> SchemaRef {
     let tags = ArrayType::new(
         StructType::try_new([
@@ -1228,6 +1235,18 @@ fn with_address_fields(
     "address.city",
     |s: &StructType| with_address_fields(s, |a| vec![field(a, "city").with_name("town"), field(a, "zip")]),
     Some("address.city")
+)]
+#[case::drop_file_column(
+    file_schema(),
+    "id,f.size",
+    |s: &StructType| vec![field(s, "id")],
+    Some("f.size")
+)]
+#[case::rename_file_column(
+    file_schema(),
+    "id,f.size",
+    |s: &StructType| vec![field(s, "id"), field(s, "f").with_name("g")],
+    Some("f.size")
 )]
 #[case::drop_unlisted_nested_sibling(
     nested_schema(),

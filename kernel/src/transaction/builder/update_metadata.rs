@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::metadata_validation::validate_metadata_for_write;
 use crate::actions::Metadata;
 use crate::expressions::ColumnName;
-use crate::schema::{SchemaRef, StructType};
+use crate::schema::{DataType, SchemaRef, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, TableFeature, add_feature_to_lists, add_schema_required_features,
@@ -278,13 +278,15 @@ fn validate_stats_columns_unchanged(
 }
 
 /// Returns the column-mapping IDs of the struct fields along `path`, or `None` if the path does
-/// not resolve. Names match exactly if `exact` is set, and case-insensitively otherwise.
+/// not resolve. Names match exactly if `exact` is set, and case-insensitively otherwise. A path
+/// into a `file` column ends at that column: its sub-fields carry no column-mapping IDs.
 fn column_mapping_ids_at_path(
     schema: &StructType,
     path: &ColumnName,
     exact: bool,
 ) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
+    let mut in_file = false;
     schema
         .visit_fields_of_path_by(
             path,
@@ -297,7 +299,12 @@ fn column_mapping_ids_at_path(
                         .find(|field| field.name().eq_ignore_ascii_case(name))
                 }
             },
-            |field| ids.push(field.column_mapping_id()),
+            |field| {
+                if !in_file {
+                    ids.push(field.column_mapping_id());
+                }
+                in_file |= matches!(field.data_type(), DataType::File(_));
+            },
         )
         .ok()?;
     ids.into_iter().collect()
