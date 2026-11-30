@@ -408,12 +408,23 @@ mod tests {
         with_protocol_and_metadata(config, None, Some(protocol))
     }
 
+    /// Prepares a property-only update that applies `changes` (see [`metadata_with_changes`]).
+    fn prepare_with_changes(
+        read_config: &TableConfiguration,
+        changes: &[(&str, Option<&str>)],
+    ) -> Result<PreparedUpdateTableMetadata> {
+        prepare_update_table_metadata(
+            read_config,
+            metadata_with_changes(read_config, changes),
+            false,
+        )
+    }
+
     /// Prepares an update that only sets an unrelated property.
     fn prepare_property_update(
         read_config: &TableConfiguration,
     ) -> Result<PreparedUpdateTableMetadata> {
-        let requested = metadata_with_changes(read_config, &[("app.key", Some("value"))]);
-        prepare_update_table_metadata(read_config, requested, false)
+        prepare_with_changes(read_config, &[("app.key", Some("value"))])
     }
 
     /// Returns `config` with its metadata and/or protocol replaced.
@@ -532,9 +543,8 @@ mod tests {
             StructField::nullable("v", DataType::unshredded_variant()),
         ]));
         let read_config = create_test_table(schema, &[]);
-        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
-
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]).unwrap();
 
         let config = &prepared.table_config;
         assert!(prepared.should_emit_protocol);
@@ -581,9 +591,8 @@ mod tests {
             StructField::nullable("f", DataType::file_type()),
         ]));
         let read_config = create_test_table(schema, &[]);
-        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
-
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]).unwrap();
 
         let schema = prepared.table_config.logical_schema();
         let file = schema.field("f").unwrap();
@@ -633,9 +642,8 @@ mod tests {
                 metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, max_id.to_string());
         }
         let read_config = with_protocol_and_metadata(&created, Some(metadata), None);
-        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
-
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]).unwrap();
 
         let config = &prepared.table_config;
         let base = configured_max_id.unwrap_or(0);
@@ -746,15 +754,14 @@ mod tests {
     #[test]
     fn uniform_rejects_iceberg_compat_value_that_does_not_parse_as_true() {
         let read_config = iceberg_compat_v2_table();
-        let requested = metadata_with_changes(
-            &read_config,
-            &[
-                (ENABLE_ICEBERG_COMPAT_V2, Some("TRUE")),
-                (UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg")),
-            ],
-        );
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_with_changes(
+                &read_config,
+                &[
+                    (ENABLE_ICEBERG_COMPAT_V2, Some("TRUE")),
+                    (UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg")),
+                ],
+            ),
             "to enable iceberg uniform format",
         );
     }
@@ -951,8 +958,7 @@ mod tests {
         #[case] expected_error: Option<&str>,
     ) {
         let read_config = iceberg_compat_v2_table();
-        let requested = metadata_with_changes(&read_config, changes);
-        let result = prepare_update_table_metadata(&read_config, requested, false);
+        let result = prepare_with_changes(&read_config, changes);
         match expected_error {
             Some(expected) => assert_result_error_with_message(result, expected),
             None => {
@@ -988,7 +994,7 @@ mod tests {
         prepare_property_update(c)
     })]
     #[case::property_removed(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, metadata_with_changes(c, &[("app.owner", None)]), false)
+        prepare_with_changes(c, &[("app.owner", None)])
     })]
     #[case::string_column_added(|c: &TableConfiguration| {
         add_column(c, StructField::nullable("added", DataType::STRING))
@@ -1033,9 +1039,8 @@ mod tests {
         let read_config = snapshot.table_configuration().clone();
         assert_eq!(read_config.protocol().min_reader_version(), 1);
         assert_eq!(read_config.protocol().min_writer_version(), 2);
-        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
-
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared =
+            prepare_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]).unwrap();
 
         assert!(prepared.should_emit_protocol);
         let protocol = prepared.table_config.protocol();
