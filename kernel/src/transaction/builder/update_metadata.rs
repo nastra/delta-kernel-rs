@@ -782,6 +782,10 @@ mod tests {
     #[test]
     fn iceberg_compat_update_with_complete_nested_ids_keeps_schema() {
         let read_config = iceberg_compat_v2_table();
+        let schema = read_config.logical_schema();
+        let mut configuration = read_config.metadata().configuration().clone();
+        let assigned = assign_iceberg_compat_nested_ids(&schema, &mut configuration).unwrap();
+        assert!(Arc::ptr_eq(&assigned, &schema));
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
         assert_eq!(
