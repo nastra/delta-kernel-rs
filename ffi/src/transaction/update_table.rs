@@ -300,6 +300,8 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata(
 
 /// Adds a nullable top-level field described by a single-field engine schema.
 ///
+/// See `UpdateTableTransactionBuilder::add_column` for the validation rules.
+///
 /// # Safety
 ///
 /// All handles and `field` must be valid. This call borrows `engine` and `field` and
@@ -317,6 +319,8 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column(
 }
 
 /// Adds a nullable field beneath a nested parent path.
+///
+/// See `UpdateTableTransactionBuilder::add_column_at` for the validation rules.
 ///
 /// # Safety
 ///

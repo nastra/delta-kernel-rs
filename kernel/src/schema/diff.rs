@@ -1140,8 +1140,6 @@ mod tests {
             .filter(|u| u.path.path().len() == 1)
             .collect();
         assert_eq!(top_level_updates.len(), 0);
-
-        // A rename and an added nullable field
     }
 
     #[test]
@@ -1283,10 +1281,6 @@ mod tests {
         assert!(paths.contains(&column_name!("existing")));
         assert!(paths.contains(&column_name!("existing_struct")));
         assert!(paths.contains(&column_name!("existing_struct.new_name")));
-
-        // Added a non-nullable struct "new_struct"
-
-        // nested_field should NOT appear as added since new_struct is its ancestor
     }
 
     #[test]

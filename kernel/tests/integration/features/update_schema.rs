@@ -646,7 +646,6 @@ async fn updated_schema_requires_column_mapping(
     field(s, "tags"),
     StructField::nullable("part", field(s, "part").data_type().clone()),
 ], "Cannot drop or rename partition column 'part'")]
-// Partition values are not stored in data files, so this drops every column the files hold.
 #[case::only_partition_columns_kept(
     |s: &StructType| vec![field(s, "part")],
     "the table must keep at least one non-partition column"

@@ -33,7 +33,8 @@ pub(crate) enum SchemaOperation {
     AddColumn {
         /// Receiving struct; `None` selects the root schema.
         parent: Option<ColumnName>,
-        /// The nullable, non-metadata field to add.
+        /// The field to add. It and every field nested in it must be nullable, and it must not
+        /// be a metadata column.
         field: StructField,
     },
     /// Change a column's nullability from NOT NULL to nullable.

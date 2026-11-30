@@ -78,8 +78,7 @@ pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
     schema_changes: Option<Vec<SchemaOperation>>,
-    /// The complete schema from `with_updated_schema`. `build()` rejects it alongside
-    /// `schema_changes`.
+    /// The complete schema from `with_updated_schema`.
     replacement_schema: Option<SchemaRef>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
@@ -259,9 +258,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
     /// it and every field nested in it must be nullable because existing data files do not
-    /// contain it. Its name must not equal a
-    /// configured materialized row-tracking column name. On column-mapping tables, Kernel assigns
-    /// or preserves column-mapping IDs and physical names.
+    /// contain it. Its name must not equal a configured materialized row-tracking column name. On
+    /// column-mapping tables, Kernel assigns or preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column(mut self, field: StructField) -> Self {
@@ -484,6 +482,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         local_state,
         _mode: _,
     } = builder;
+    let has_schema_changes = local_state.has_schema_changes();
     let UpdateTableBuilderState {
         snapshot: read_snapshot,
         operation,
@@ -535,7 +534,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
     )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
-    let has_schema_changes = schema_changes.is_some() || replacement_schema.is_some();
     if has_schema_changes {
         ensure_schema_changes_supported(&effective_table_config)?;
     }
