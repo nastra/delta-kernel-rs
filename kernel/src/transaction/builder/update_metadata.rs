@@ -947,6 +947,37 @@ mod tests {
         );
     }
 
+    /// The deletion-vector check applies only while icebergCompatV2 is enabled.
+    #[rstest]
+    #[case::v2_supported_not_enabled(ENABLE_ICEBERG_COMPAT_V2, true)]
+    #[case::v3_enabled(ENABLE_ICEBERG_COMPAT_V3, false)]
+    fn supported_deletion_vectors_are_allowed_without_enabled_iceberg_compat_v2(
+        #[case] compat_key: &str,
+        #[case] disable_after_create: bool,
+    ) {
+        let created = create_test_table(test_schema_flat(), &[(compat_key, "true")]);
+        let created = if disable_after_create {
+            let metadata = metadata_with_changes(&created, &[(compat_key, Some("false"))]);
+            with_protocol_and_metadata(&created, Some(metadata), None)
+        } else {
+            created
+        };
+        let read_config = with_protocol_features(&created, |reader_features, writer_features| {
+            reader_features.push(TableFeature::DeletionVectors);
+            writer_features.push(TableFeature::DeletionVectors);
+        });
+        assert!(!read_config.is_feature_enabled(&TableFeature::IcebergCompatV2));
+
+        let prepared = prepare_property_update(&read_config).unwrap();
+
+        assert!(!prepared.should_emit_protocol);
+        assert!(
+            prepared
+                .table_config
+                .is_feature_supported(&TableFeature::DeletionVectors)
+        );
+    }
+
     #[rstest]
     #[case::v2_enabled(&[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg"))], None)]
     #[case::v2_disabled(
