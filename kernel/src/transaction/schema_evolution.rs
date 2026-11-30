@@ -1092,7 +1092,10 @@ mod tests {
     #[case::above_protocol_max(i32::MAX as i64 + 1)]
     #[case::i64_max(i64::MAX)]
     #[case::negative(-1)]
-    fn alter_with_out_of_range_persisted_max_column_id_is_rejected(#[case] seed: i64) {
+    fn alter_with_out_of_range_persisted_max_column_id_is_rejected(
+        #[case] seed: i64,
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::None)] mode: ColumnMappingMode,
+    ) {
         let ops = vec![SchemaOperation::add_column(
             None,
             StructField::nullable("anything", DataType::INTEGER),
@@ -1100,7 +1103,7 @@ mod tests {
         let err = apply_schema_operations(
             simple_schema(),
             ops,
-            ColumnMappingMode::Name,
+            mode,
             Some(seed),
             false, /* cdf_enabled */
         )
