@@ -7,7 +7,7 @@
 //! and receive fresh identities; Kernel never accepts a caller-chosen identity for a new field.
 //! This mirrors Delta Kernel Java's `SchemaUtils.validateUpdatedSchemaAndGetUpdatedSchema`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::actions::Metadata;
@@ -77,22 +77,15 @@ pub(crate) fn evolve_metadata_to_schema(
     for field in schema.fields() {
         reject_metadata_columns(field)?;
     }
-    let mut current_ids = HashSet::new();
-    for_each_struct_field(&current_schema, |field| {
-        current_ids.extend(field.column_mapping_id());
-        Ok(())
-    })?;
-    for_each_struct_field(schema, |field| {
-        reject_caller_assigned_column_mapping_metadata(field, &current_ids)
-    })?;
-
-    let schema = assign_new_field_identities(schema, &mut max_column_id)?;
     let mut current_fields = HashMap::new();
     for_each_struct_field(&current_schema, |field| {
         current_fields.extend(field.column_mapping_id().map(|id| (id, field)));
         Ok(())
     })?;
-    let schema = inherit_kernel_managed_metadata(&schema, &current_fields)?;
+    for_each_struct_field(schema, |field| {
+        reject_caller_assigned_column_mapping_metadata(field, &current_fields)
+    })?;
+    let schema = assign_field_identities(schema, &current_fields, &mut max_column_id)?;
     let diff = SchemaDiff::new(&current_schema, &schema)
         .map_err(|e| KernelError::schema(format!("Invalid schema update: {e}")))?;
     for added in &diff.added_fields {
@@ -173,12 +166,12 @@ fn validate_clustering_columns_retained(
 /// a field dropped earlier, whose values existing data files still contain.
 fn reject_caller_assigned_column_mapping_metadata(
     field: &StructField,
-    current_ids: &HashSet<i64>,
+    current_fields: &HashMap<i64, &StructField>,
 ) -> KernelResult<()> {
     let annotations = field.validate_and_extract_existing_column_mapping_annotations()?;
     match (annotations.id, annotations.physical_name) {
         (None, None) => Ok(()),
-        (Some(id), Some(_)) if current_ids.contains(&id) => Ok(()),
+        (Some(id), Some(_)) if current_fields.contains_key(&id) => Ok(()),
         (Some(id), Some(_)) => Err(KernelError::schema(format!(
             "Field '{}' has column mapping id {id}, which does not belong to an existing field. \
              Omit column mapping metadata from new fields; Kernel assigns it",
@@ -193,42 +186,57 @@ fn reject_caller_assigned_column_mapping_metadata(
     }
 }
 
-/// Assigns a fresh column-mapping ID and physical name to every field without one, advancing
-/// `max_column_id`. Fields that keep their identity are left unchanged.
-fn assign_new_field_identities(
+/// Returns `schema` with the column-mapping identities and Kernel-maintained metadata of every
+/// field.
+///
+/// A field without a column-mapping ID is new: it and its nested fields get fresh IDs and physical
+/// names, advancing `max_column_id`. A retained field keeps its identity and takes the current
+/// field's Parquet field ids and nested column-mapping ids, so a caller's copy can neither drop nor
+/// change them. A retained field that omits its `delta.typeChanges` history keeps the current one:
+/// the protocol requires writers to preserve it, and a caller-built schema may not carry it. A
+/// history that differs from the current one is rejected by [`validate_metadata_change`].
+fn assign_field_identities(
     schema: &StructType,
+    current_fields: &HashMap<i64, &StructField>,
     max_column_id: &mut i64,
 ) -> KernelResult<StructType> {
     let fields = schema
         .fields()
         .map(|field| {
-            if field.column_mapping_id().is_none() {
+            // Retained fields skip `try_assign_flat_column_mapping_info`, which rejects the
+            // Kernel-maintained nested ids they may carry.
+            let Some(id) = field.column_mapping_id() else {
                 return try_assign_flat_column_mapping_info(field, max_column_id);
-            }
+            };
             let mut field = field.clone();
-            field.data_type = assign_new_identities_in_type(&field.data_type, max_column_id)?;
+            if let Some(current) = current_fields.get(&id) {
+                inherit_kernel_managed_metadata(&mut field, current);
+            }
+            field.data_type =
+                assign_identities_in_type(&field.data_type, current_fields, max_column_id)?;
             Ok(field)
         })
         .collect::<KernelResult<Vec<_>>>()?;
     StructType::try_new(fields)
 }
 
-fn assign_new_identities_in_type(
+fn assign_identities_in_type(
     data_type: &DataType,
+    current_fields: &HashMap<i64, &StructField>,
     max_column_id: &mut i64,
 ) -> KernelResult<DataType> {
     Ok(match data_type {
         DataType::Struct(struct_type) => {
-            assign_new_field_identities(struct_type, max_column_id)?.into()
+            assign_field_identities(struct_type, current_fields, max_column_id)?.into()
         }
         DataType::Array(array_type) => ArrayType::new(
-            assign_new_identities_in_type(array_type.element_type(), max_column_id)?,
+            assign_identities_in_type(array_type.element_type(), current_fields, max_column_id)?,
             array_type.contains_null(),
         )
         .into(),
         DataType::Map(map_type) => MapType::new(
-            assign_new_identities_in_type(map_type.key_type(), max_column_id)?,
-            assign_new_identities_in_type(map_type.value_type(), max_column_id)?,
+            assign_identities_in_type(map_type.key_type(), current_fields, max_column_id)?,
+            assign_identities_in_type(map_type.value_type(), current_fields, max_column_id)?,
             map_type.value_contains_null(),
         )
         .into(),
@@ -242,72 +250,25 @@ fn is_kernel_maintained_id_key(key: &str) -> bool {
     key.starts_with("parquet.field.") || key == ColumnMetadataKey::ColumnMappingNestedIds.as_ref()
 }
 
-/// Carries Kernel-maintained metadata of each retained field over from the current schema.
-///
-/// A retained field that omits its `delta.typeChanges` history keeps the current one: the protocol
-/// requires writers to preserve it, and a caller-built schema may not carry it. A history that
-/// differs from the current one is rejected by [`validate_metadata_change`]. The Parquet field ids
-/// and nested column-mapping ids always come from the current field, so a caller's copy can neither
-/// drop nor change them.
-fn inherit_kernel_managed_metadata(
-    schema: &StructType,
-    current_fields: &HashMap<i64, &StructField>,
-) -> KernelResult<StructType> {
+/// Copies the Kernel-maintained metadata of `current` onto its retained copy `field`.
+fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructField) {
     let type_changes = ColumnMetadataKey::TypeChanges.as_ref();
-    let fields = schema
-        .fields()
-        .map(|field| {
-            let mut field = field.clone();
-            if let Some(current) = field
-                .column_mapping_id()
-                .and_then(|id| current_fields.get(&id))
-            {
-                if let Some(history) = current.metadata.get(type_changes) {
-                    field
-                        .metadata
-                        .entry(type_changes.into())
-                        .or_insert_with(|| history.clone());
-                }
-                field
-                    .metadata
-                    .retain(|key, _| !is_kernel_maintained_id_key(key.as_str()));
-                field.metadata.extend(
-                    current
-                        .metadata
-                        .iter()
-                        .filter(|(key, _)| is_kernel_maintained_id_key(key.as_str()))
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                );
-            }
-            field.data_type =
-                inherit_kernel_managed_metadata_in_type(&field.data_type, current_fields)?;
-            Ok(field)
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-    StructType::try_new(fields)
-}
-
-fn inherit_kernel_managed_metadata_in_type(
-    data_type: &DataType,
-    current_fields: &HashMap<i64, &StructField>,
-) -> KernelResult<DataType> {
-    Ok(match data_type {
-        DataType::Struct(struct_type) => {
-            inherit_kernel_managed_metadata(struct_type, current_fields)?.into()
-        }
-        DataType::Array(array_type) => ArrayType::new(
-            inherit_kernel_managed_metadata_in_type(array_type.element_type(), current_fields)?,
-            array_type.contains_null(),
-        )
-        .into(),
-        DataType::Map(map_type) => MapType::new(
-            inherit_kernel_managed_metadata_in_type(map_type.key_type(), current_fields)?,
-            inherit_kernel_managed_metadata_in_type(map_type.value_type(), current_fields)?,
-            map_type.value_contains_null(),
-        )
-        .into(),
-        other => other.clone(),
-    })
+    if let Some(history) = current.metadata.get(type_changes) {
+        field
+            .metadata
+            .entry(type_changes.into())
+            .or_insert_with(|| history.clone());
+    }
+    field
+        .metadata
+        .retain(|key, _| !is_kernel_maintained_id_key(key.as_str()));
+    field.metadata.extend(
+        current
+            .metadata
+            .iter()
+            .filter(|(key, _)| is_kernel_maintained_id_key(key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
 }
 
 /// Validates a field that is new in the updated schema, including its nested fields.
