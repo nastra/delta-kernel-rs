@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use crate::schema::{
-    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, StructType, TypeChange,
+    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, TypeChange,
 };
 use crate::table_features::is_iceberg_allowed_type_change;
 use crate::utils::require;
@@ -24,49 +24,37 @@ pub(super) enum AllowedTypeWidening {
     IcebergV2,
 }
 
-/// Rejects type changes of partition columns whose existing partition values Kernel cannot parse
-/// as the new type. Partition values are stored as strings in the log, and Kernel parses neither a
-/// date string as a `timestamp_ntz` nor a decimal string whose scale differs from the target scale.
-pub(super) fn validate_partition_column_type_changes<'a>(
-    partition_columns: impl IntoIterator<Item = &'a String>,
-    current_schema: &StructType,
-    schema: &StructType,
+/// Rejects a type change of partition column `column` whose existing partition values Kernel
+/// cannot parse as the new type. Partition values are stored as strings in the log and parsed with
+/// `PrimitiveType::parse_scalar`, so only widenings whose stored strings parse unchanged as the new
+/// type are allowed: integer and float widenings, decimal precision increases, and integer to
+/// decimal with scale 0.
+pub(super) fn validate_partition_column_type_change(
+    column: &str,
+    from: &DataType,
+    to: &DataType,
 ) -> KernelResult<()> {
     use PrimitiveType::*;
-    for column in partition_columns {
-        // Like the partition drop check, resolve the column case-insensitively and follow it by
-        // column-mapping ID.
-        let Some(current) = current_schema
-            .fields()
-            .find(|field| field.name().eq_ignore_ascii_case(column))
-        else {
-            continue;
+    let readable = from == to
+        || match (from, to) {
+            (DataType::Primitive(from), DataType::Primitive(to)) => match (from, to) {
+                (Byte, Short | Integer | Long | Double)
+                | (Short, Integer | Long | Double)
+                | (Integer, Long | Double)
+                | (Float, Double) => true,
+                (Decimal(from), Decimal(to)) => from.scale() == to.scale(),
+                (Byte | Short | Integer | Long, Decimal(to)) => to.scale() == 0,
+                _ => false,
+            },
+            _ => false,
         };
-        let Some(updated) = schema.fields().find(|field| {
-            field.column_mapping_id().is_some()
-                && field.column_mapping_id() == current.column_mapping_id()
-        }) else {
-            continue;
-        };
-        let (DataType::Primitive(from), DataType::Primitive(to)) =
-            (current.data_type(), updated.data_type())
-        else {
-            continue;
-        };
-        let readable = match (from, to) {
-            (Decimal(from), Decimal(to)) => from.scale() == to.scale(),
-            (Byte | Short | Integer | Long, Decimal(to)) => to.scale() == 0,
-            (Date, TimestampNtz) => false,
-            _ => true,
-        };
-        require!(
-            readable,
-            KernelError::unsupported(format!(
-                "Cannot change the type of partition column '{column}' from {from} to {to}: \
-                 Kernel cannot read the existing partition values as the new type"
-            ))
-        );
-    }
+    require!(
+        readable,
+        KernelError::unsupported(format!(
+            "Cannot change the type of partition column '{column}' from {from} to {to}: Kernel \
+             cannot read the existing partition values as the new type"
+        ))
+    );
     Ok(())
 }
 
@@ -236,29 +224,5 @@ mod tests {
     ) {
         let error = collect_type_changes(&current, &updated, &[], "f").unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
-    }
-
-    #[test]
-    fn partition_column_type_change_check_resolves_the_column_in_any_case() {
-        let field_with_id = |data_type: DataType| {
-            let mut field = StructField::nullable("d", data_type);
-            field.metadata.insert(
-                ColumnMetadataKey::ColumnMappingId.as_ref().into(),
-                MetadataValue::Number(1),
-            );
-            field
-        };
-        let current = StructType::try_new([field_with_id(DataType::DATE)]).unwrap();
-        let updated = StructType::try_new([field_with_id(DataType::TIMESTAMP_NTZ)]).unwrap();
-        // The metadata records the partition column in a different case than the schema.
-        let partition_columns = ["D".to_string()];
-        let error = validate_partition_column_type_changes(&partition_columns, &current, &updated)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Cannot change the type of partition column 'D'"),
-            "{error}"
-        );
     }
 }

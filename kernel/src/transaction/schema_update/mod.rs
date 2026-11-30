@@ -109,11 +109,6 @@ pub(crate) fn evolve_metadata_to_schema(
         validate_added_field(added)?;
     }
     validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
-    type_widening::validate_partition_column_type_changes(
-        table_config.metadata().partition_columns(),
-        &current_schema,
-        &schema,
-    )?;
     // Property updates cannot enable change data feed on an existing table, so the read
     // configuration decides the reserved-name check. The `delta.dataSkippingStatsColumns` check
     // runs on the final configuration in the builder, see `validate_schema_references_retained`.
@@ -451,7 +446,8 @@ fn is_protocol_metadata_key(key: &str) -> bool {
     key.starts_with("delta.") || key.parse::<ColumnMetadataKey>().is_ok()
 }
 
-/// Rejects dropping or renaming a partition column, including a rename that only changes case.
+/// Rejects dropping or renaming a partition column, including a rename that only changes case, and
+/// a type change whose existing partition values Kernel cannot read.
 /// Partition columns are recorded by logical name in the metadata, and Kernel resolves them by
 /// exact name, so a rename would orphan the partition values of existing files.
 fn validate_partition_columns_unchanged(
@@ -475,13 +471,17 @@ fn validate_partition_columns_unchanged(
         // Compare with the current field's name: the metadata may spell the column in another
         // case. Matching by ID also rejects dropping the column and re-adding one with the same
         // name, whose new physical name would orphan the existing partition values.
-        let kept = schema
+        let updated = schema
             .fields()
-            .any(|field| field.column_mapping_id() == Some(id) && field.name() == current.name());
-        require!(
-            kept,
-            KernelError::schema(format!("Cannot drop or rename partition column '{column}'"))
-        );
+            .find(|field| field.column_mapping_id() == Some(id) && field.name() == current.name())
+            .ok_or_else(|| {
+                KernelError::schema(format!("Cannot drop or rename partition column '{column}'"))
+            })?;
+        type_widening::validate_partition_column_type_change(
+            column,
+            current.data_type(),
+            updated.data_type(),
+        )?;
     }
     Ok(())
 }
@@ -598,14 +598,20 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::unchanged("part", true)]
-    #[case::renamed("partition", false)]
+    #[case::unchanged("part", DataType::STRING, true)]
+    #[case::renamed("partition", DataType::STRING, false)]
+    #[case::unreadable_type_change("part", DataType::INTEGER, false)]
     fn partition_columns_recorded_in_another_case_are_matched_by_the_field_name(
         #[case] updated_name: &str,
+        #[case] updated_type: DataType,
         #[case] accepted: bool,
     ) {
         let current = StructType::try_new([field_with_id("part", 1)]).unwrap();
-        let updated = StructType::try_new([field_with_id(updated_name, 1)]).unwrap();
+        let updated = StructType::try_new([StructField {
+            data_type: updated_type,
+            ..field_with_id(updated_name, 1)
+        }])
+        .unwrap();
         // The metadata spells the partition column in a different case than the schema.
         let metadata = Metadata::try_new(
             None,
