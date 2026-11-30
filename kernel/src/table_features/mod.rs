@@ -18,7 +18,7 @@ pub(crate) use column_mapping::{assign_column_mapping_metadata, find_max_column_
 use delta_kernel_derive::internal_api;
 #[cfg(feature = "geo-type-in-dev")]
 pub(crate) use geospatial::validate_geospatial_feature_support;
-pub(crate) use iceberg_compat::v2::V2_VALIDATOR;
+pub(crate) use iceberg_compat::v2::{V2_VALIDATOR, check_no_deletion_vectors_support};
 pub(crate) use iceberg_compat::v3::V3_VALIDATOR;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use iceberg_compat::v4::V4_VALIDATOR;

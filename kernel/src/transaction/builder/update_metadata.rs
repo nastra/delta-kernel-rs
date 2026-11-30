@@ -20,7 +20,7 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, LEGACY_WRITER_FEATURES,
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
-    V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, assign_column_mapping_metadata,
+    V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, check_no_deletion_vectors_support, assign_column_mapping_metadata,
     assign_nested_cm_ids, drop_column_mapping_metadata, ensure_domain_metadata_dependency,
     extract_enabled_reader_features, find_max_column_id_in_schema,
     get_column_mapping_mode_from_properties, validate_iceberg_compat_if_needed,
@@ -125,7 +125,7 @@ pub(super) fn prepare_update_table_metadata(
     } else {
         TableConfiguration::try_new_with_schema(read_config, metadata, schema)?
     };
-    validate_final_configuration(read_config, &table_config)?;
+    validate_final_configuration(&table_config)?;
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
@@ -221,10 +221,7 @@ fn validate_transitions(
 
 /// Validates the configuration an update commits. Java runs the equivalent checks on the effective
 /// metadata and protocol of every update.
-fn validate_final_configuration(
-    read_config: &TableConfiguration,
-    table_config: &TableConfiguration,
-) -> Result<()> {
+fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
     // Java: `TableFeatures.validateKernelCanWriteToTable`.
     table_config.ensure_write_supported()?;
     // Java: `performIcebergCompatUpgradesAndValidation`.
@@ -235,31 +232,11 @@ fn validate_final_configuration(
             IcebergCompatValidationContext::Write,
         )?;
     }
-    validate_iceberg_compat_v2_without_deletion_vectors(read_config, table_config)?;
+    // The final protocol retains every feature of the read protocol, so this also rejects
+    // deletion vectors that only the read protocol supports.
+    check_no_deletion_vectors_support(table_config)?;
     validate_universal_format(table_config.metadata().configuration())?;
     validate_row_tracking_column_names(table_config)?;
-    Ok(())
-}
-
-/// Rejects `icebergCompatV2` when the final or the read protocol supports `deletionVectors`, as
-/// Java's `IcebergCompatMetadataValidatorAndUpdater.CHECK_HAS_NO_DELETION_VECTORS` does. Files
-/// written while deletion vectors were enabled may still carry them, so support is enough to
-/// reject.
-fn validate_iceberg_compat_v2_without_deletion_vectors(
-    read_config: &TableConfiguration,
-    table_config: &TableConfiguration,
-) -> KernelResult<()> {
-    let supports_deletion_vectors = [read_config, table_config]
-        .iter()
-        .any(|config| config.is_feature_supported(&TableFeature::DeletionVectors));
-    if table_config.is_feature_enabled(&TableFeature::IcebergCompatV2) && supports_deletion_vectors
-    {
-        return Err(KernelError::unsupported(format!(
-            "Table features [{}] are incompatible with {}.",
-            TableFeature::DeletionVectors,
-            TableFeature::IcebergCompatV2
-        )));
-    }
     Ok(())
 }
 
@@ -1108,31 +1085,6 @@ mod tests {
                 .is_feature_supported(&TableFeature::AllowColumnDefaults)
         );
         assert!(!prepared.should_emit_protocol);
-    }
-
-    #[test]
-    fn iceberg_compat_v2_with_deletion_vectors_only_in_read_protocol_is_rejected() {
-        let final_config = iceberg_compat_v2_table();
-        let protocol = final_config.protocol();
-        let mut reader_features = protocol.reader_features().unwrap().to_vec();
-        reader_features.push(TableFeature::DeletionVectors);
-        let mut writer_features = protocol.writer_features().unwrap().to_vec();
-        writer_features.push(TableFeature::DeletionVectors);
-        let read_config = TableConfiguration::try_new(
-            final_config.metadata().clone(),
-            Protocol::try_new_modern(reader_features, writer_features).unwrap(),
-            final_config.table_root().clone(),
-            final_config.version(),
-        )
-        .unwrap();
-        assert!(!final_config.is_feature_supported(&TableFeature::DeletionVectors));
-        let result =
-            validate_iceberg_compat_v2_without_deletion_vectors(&read_config, &final_config)
-                .map_err(crate::Error::from);
-        assert_error_contains(
-            result,
-            "Table features [deletionVectors] are incompatible with icebergCompatV2",
-        );
     }
 
     #[test]
