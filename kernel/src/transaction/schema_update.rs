@@ -23,7 +23,7 @@ use crate::table_features::{
 use crate::transaction::schema_evolution::{
     metadata_with_schema, reject_generated_or_identity_metadata, reject_metadata_columns,
 };
-use crate::transforms::{SchemaTransform, transform_output_type};
+use crate::transforms::{for_each_column_field, for_each_column_field_in};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
@@ -82,11 +82,11 @@ pub(crate) fn evolve_metadata_to_schema(
         reject_metadata_columns(field)?;
     }
     let mut current_fields = HashMap::new();
-    for_each_struct_field(&current_schema, |field| {
+    for_each_column_field(&current_schema, |field| {
         current_fields.extend(field.column_mapping_id().map(|id| (id, field)));
         Ok(())
     })?;
-    for_each_struct_field(schema, |field| {
+    for_each_column_field(schema, |field| {
         reject_caller_assigned_column_mapping_metadata(field, &current_fields)
     })?;
     let schema = assign_field_identities(schema, &current_fields, &mut max_column_id)?;
@@ -287,7 +287,7 @@ fn validate_added_field(added: &FieldChange) -> KernelResult<()> {
         ))
     );
     reject_generated_or_identity_metadata(&added.field)?;
-    for_each_struct_field_in(&added.field, |field| {
+    for_each_column_field_in(&added.field, |field| {
         // Every new struct field must be nullable, including fields nested in structs, arrays, and
         // maps of the added field.
         require!(
@@ -483,45 +483,6 @@ fn column_mapping_ids_at_path(
         };
     }
     Some(ids)
-}
-
-/// Calls `f` for every struct field in `schema`, at any nesting depth.
-fn for_each_struct_field<'a>(
-    schema: &'a StructType,
-    f: impl FnMut(&'a StructField) -> KernelResult<()>,
-) -> KernelResult<()> {
-    StructFieldVisitor(f).transform_struct(schema)
-}
-
-/// Calls `f` for `field` and every struct field nested in it.
-fn for_each_struct_field_in<'a>(
-    field: &'a StructField,
-    f: impl FnMut(&'a StructField) -> KernelResult<()>,
-) -> KernelResult<()> {
-    StructFieldVisitor(f).transform_struct_field(field)
-}
-
-struct StructFieldVisitor<F>(F);
-
-impl<'a, F: FnMut(&'a StructField) -> KernelResult<()>> SchemaTransform<'a>
-    for StructFieldVisitor<F>
-{
-    transform_output_type!(|'a, T| KernelResult<()>);
-
-    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
-        (self.0)(field)?;
-        self.recurse_into_struct_field(field)
-    }
-
-    // The fields inside variant and file values are part of the type, not table columns: they
-    // carry no column-mapping identity and may be non-nullable.
-    fn transform_variant(&mut self, _: &'a StructType) -> KernelResult<()> {
-        Ok(())
-    }
-
-    fn transform_file(&mut self, _: &'a StructType) -> KernelResult<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

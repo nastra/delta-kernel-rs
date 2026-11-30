@@ -12,6 +12,7 @@ pub(crate) use carrier::{carrier_into_inner_opt, carrier_try_none};
 
 pub use self::expression::{ExpressionDepthChecker, ExpressionTransform};
 pub use self::schema::{SchemaDepthChecker, SchemaTransform};
+pub(crate) use self::schema::{for_each_column_field, for_each_column_field_in};
 
 /// Defines a transform's `Output` and `Residual` associated types.
 ///

@@ -1,5 +1,6 @@
 use std::borrow::{Cow, ToOwned};
 
+use crate::KernelResult;
 #[cfg(feature = "udt-in-dev")]
 use crate::schema::UserDefinedType;
 use crate::schema::{ArrayType, DataType, MapType, PrimitiveType, StructField, StructType};
@@ -283,6 +284,47 @@ impl<'a> SchemaTransform<'a> for SchemaDepthChecker {
     }
     fn transform_map(&mut self, mtype: &'a MapType) -> Result<(), ()> {
         self.depth_limited(Self::recurse_into_map, mtype)
+    }
+}
+
+/// Calls `f` for every table-column field in `schema`, at any nesting depth.
+///
+/// The fields inside variant and file values are part of their type, not table columns: they carry
+/// no column-mapping identity and may be non-nullable, so they are skipped.
+pub(crate) fn for_each_column_field<'a>(
+    schema: &'a StructType,
+    f: impl FnMut(&'a StructField) -> KernelResult<()>,
+) -> KernelResult<()> {
+    ColumnFieldVisitor(f).transform_struct(schema)
+}
+
+/// Calls `f` for `field` and every table-column field nested in it, like
+/// [`for_each_column_field`].
+pub(crate) fn for_each_column_field_in<'a>(
+    field: &'a StructField,
+    f: impl FnMut(&'a StructField) -> KernelResult<()>,
+) -> KernelResult<()> {
+    ColumnFieldVisitor(f).transform_struct_field(field)
+}
+
+struct ColumnFieldVisitor<F>(F);
+
+impl<'a, F: FnMut(&'a StructField) -> KernelResult<()>> SchemaTransform<'a>
+    for ColumnFieldVisitor<F>
+{
+    transform_output_type!(|'a, T| KernelResult<()>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
+        (self.0)(field)?;
+        self.recurse_into_struct_field(field)
+    }
+
+    fn transform_variant(&mut self, _: &'a StructType) -> KernelResult<()> {
+        Ok(())
+    }
+
+    fn transform_file(&mut self, _: &'a StructType) -> KernelResult<()> {
+        Ok(())
     }
 }
 
