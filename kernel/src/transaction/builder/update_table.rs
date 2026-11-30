@@ -560,8 +560,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    let (metadata, _schema) = evolve_metadata(table_config, changes)?;
-    Ok(metadata)
+    Ok(evolve_metadata(table_config, changes)?)
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.

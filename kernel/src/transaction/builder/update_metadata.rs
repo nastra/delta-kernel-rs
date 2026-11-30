@@ -382,7 +382,7 @@ mod tests {
         read_config: &TableConfiguration,
         field: StructField,
     ) -> Result<PreparedUpdateTableMetadata> {
-        let (metadata, _) =
+        let metadata =
             evolve_metadata(read_config, vec![SchemaOperation::add_column(None, field)])?;
         prepare_update_table_metadata(read_config, metadata, true)
     }

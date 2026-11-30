@@ -247,7 +247,7 @@ pub(crate) fn apply_schema_operations(
     })
 }
 
-/// Applies schema changes and returns the evolved metadata and logical schema.
+/// Applies schema changes and returns the evolved metadata.
 ///
 /// The result is not validated against the table protocol; callers derive any required protocol
 /// features and validate the final table configuration.
@@ -259,7 +259,7 @@ pub(crate) fn apply_schema_operations(
 pub(crate) fn evolve_metadata(
     table_config: &TableConfiguration,
     operations: Vec<SchemaOperation>,
-) -> KernelResult<(Metadata, SchemaRef)> {
+) -> KernelResult<Metadata> {
     let schema = Arc::unwrap_or_clone(table_config.logical_schema());
     let column_mapping_mode = table_config.column_mapping_mode();
     let current_max_column_id = table_config.table_properties().column_mapping_max_column_id;
@@ -293,12 +293,12 @@ pub(crate) fn evolve_metadata(
     let evolved_metadata = table_config
         .metadata()
         .clone()
-        .with_schema(evolved_schema.clone())?
+        .with_schema(evolved_schema)?
         .fold_with(new_max_column_id, |evolved_metadata, id| {
             evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
         });
 
-    Ok((evolved_metadata, evolved_schema))
+    Ok(evolved_metadata)
 }
 
 #[cfg(test)]
