@@ -2154,6 +2154,9 @@ impl PrimitiveType {
     /// - Timestamp interchangeability: Timestamp <-> TimestampNtz (both are i64 microseconds since
     ///   epoch, differing only in timezone semantics; this is a physical read accommodation, not a
     ///   Delta protocol type widening rule)
+    ///
+    /// This is a read-side check. The widenings a schema change may apply are given by
+    /// `is_protocol_type_widening`.
     #[internal_api]
     pub(crate) fn can_widen_to(&self, target: &Self) -> bool {
         use PrimitiveType::*;
@@ -2171,6 +2174,30 @@ impl PrimitiveType {
                 | (Timestamp, TimestampNtz)
                 | (TimestampNtz, Timestamp)
         )
+    }
+
+    /// Returns `true` if the Delta protocol's type widening feature allows changing a column of
+    /// this type to `target`. This is the write-side set that a schema change may record in
+    /// `delta.typeChanges`; [`can_widen_to`](Self::can_widen_to) is the read-side check.
+    pub(crate) fn is_protocol_type_widening(&self, target: &Self) -> bool {
+        use PrimitiveType::*;
+        // `Decimal(p, s)` is reachable when `p - s` integer digits and `s` fractional digits fit.
+        let fits_decimal = |integer_digits: u8, scale: u8, to: &DecimalType| {
+            to.scale() >= scale && to.precision() - to.scale() >= integer_digits
+        };
+        match (self, target) {
+            (Byte, Short | Integer | Long | Double)
+            | (Short, Integer | Long | Double)
+            | (Integer, Long | Double)
+            | (Float, Double)
+            | (Date, TimestampNtz) => true,
+            (Decimal(from), Decimal(to)) => {
+                fits_decimal(from.precision() - from.scale(), from.scale(), to)
+            }
+            (Byte | Short | Integer, Decimal(to)) => fits_decimal(10, 0, to),
+            (Long, Decimal(to)) => fits_decimal(20, 0, to),
+            _ => false,
+        }
     }
 
     /// Returns `true` if `self` can back `target` in the given checkpoint field.
@@ -5768,5 +5795,44 @@ mod tests {
             normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
             ["C", "size"]
         );
+    }
+
+    fn decimal_type(precision: u8, scale: u8) -> PrimitiveType {
+        PrimitiveType::Decimal(DecimalType::try_new(precision, scale).unwrap())
+    }
+
+    #[rstest]
+    #[case::byte_to_short(PrimitiveType::Byte, PrimitiveType::Short, true)]
+    #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
+    #[case::short_to_integer(PrimitiveType::Short, PrimitiveType::Integer, true)]
+    #[case::integer_to_long(PrimitiveType::Integer, PrimitiveType::Long, true)]
+    #[case::integer_to_double(PrimitiveType::Integer, PrimitiveType::Double, true)]
+    #[case::float_to_double(PrimitiveType::Float, PrimitiveType::Double, true)]
+    #[case::date_to_timestamp_ntz(PrimitiveType::Date, PrimitiveType::TimestampNtz, true)]
+    #[case::decimal_precision(decimal_type(10, 2), decimal_type(12, 2), true)]
+    #[case::decimal_precision_and_scale(decimal_type(10, 2), decimal_type(12, 4), true)]
+    #[case::integer_to_decimal_type(PrimitiveType::Integer, decimal_type(10, 0), true)]
+    #[case::short_to_wide_decimal_type(PrimitiveType::Short, decimal_type(12, 2), true)]
+    #[case::long_to_decimal_type(PrimitiveType::Long, decimal_type(20, 0), true)]
+    #[case::long_to_narrow_decimal_type(PrimitiveType::Long, decimal_type(19, 0), false)]
+    #[case::integer_to_narrow_decimal_type(PrimitiveType::Integer, decimal_type(11, 2), false)]
+    #[case::decimal_scale_without_precision(decimal_type(10, 2), decimal_type(10, 4), false)]
+    #[case::decimal_narrowing(decimal_type(10, 2), decimal_type(8, 2), false)]
+    #[case::long_to_integer(PrimitiveType::Long, PrimitiveType::Integer, false)]
+    #[case::long_to_double(PrimitiveType::Long, PrimitiveType::Double, false)]
+    #[case::double_to_float(PrimitiveType::Double, PrimitiveType::Float, false)]
+    #[case::integer_to_string(PrimitiveType::Integer, PrimitiveType::String, false)]
+    #[case::date_to_timestamp(PrimitiveType::Date, PrimitiveType::Timestamp, false)]
+    #[case::timestamp_to_timestamp_ntz(
+        PrimitiveType::Timestamp,
+        PrimitiveType::TimestampNtz,
+        false
+    )]
+    fn type_widening_follows_the_protocol(
+        #[case] from: PrimitiveType,
+        #[case] to: PrimitiveType,
+        #[case] supported: bool,
+    ) {
+        assert_eq!(from.is_protocol_type_widening(&to), supported);
     }
 }

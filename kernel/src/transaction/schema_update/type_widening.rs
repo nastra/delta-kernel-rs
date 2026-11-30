@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::schema::{
-    ArrayType, ColumnMetadataKey, DataType, DecimalType, MapType, MetadataValue, PrimitiveType,
-    StructField, StructType,
+    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
+    StructType,
 };
 use crate::table_features::is_iceberg_allowed_type_change;
 use crate::utils::require;
@@ -92,28 +92,6 @@ pub(super) fn validate_partition_column_type_changes<'a>(
         );
     }
     Ok(())
-}
-
-/// Returns `true` if the Delta protocol allows widening a column from `from` to `to`.
-fn is_supported_type_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
-    use PrimitiveType::*;
-    // `Decimal(p, s)` is reachable when `p - s` integer digits and `s` fractional digits fit.
-    let fits_decimal = |integer_digits: u8, scale: u8, to: &DecimalType| {
-        to.scale() >= scale && to.precision() - to.scale() >= integer_digits
-    };
-    match (from, to) {
-        (Byte, Short | Integer | Long | Double)
-        | (Short, Integer | Long | Double)
-        | (Integer, Long | Double)
-        | (Float, Double)
-        | (Date, TimestampNtz) => true,
-        (Decimal(from), Decimal(to)) => {
-            fits_decimal(from.precision() - from.scale(), from.scale(), to)
-        }
-        (Byte | Short | Integer, Decimal(to)) => fits_decimal(10, 0, to),
-        (Long, Decimal(to)) => fits_decimal(20, 0, to),
-        _ => false,
-    }
 }
 
 struct TypeChangeRecorder<'a> {
@@ -283,7 +261,7 @@ fn collect_type_changes(
         }
         _ if current == updated => Ok(()),
         (DataType::Primitive(from), DataType::Primitive(to))
-            if is_supported_type_widening(from, to) =>
+            if from.is_protocol_type_widening(to) =>
         {
             out.push(TypeChange {
                 from_type: current.clone(),
@@ -311,45 +289,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    fn decimal(precision: u8, scale: u8) -> PrimitiveType {
-        PrimitiveType::Decimal(DecimalType::try_new(precision, scale).unwrap())
-    }
-
-    #[rstest]
-    #[case::byte_to_short(PrimitiveType::Byte, PrimitiveType::Short, true)]
-    #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
-    #[case::short_to_integer(PrimitiveType::Short, PrimitiveType::Integer, true)]
-    #[case::integer_to_long(PrimitiveType::Integer, PrimitiveType::Long, true)]
-    #[case::integer_to_double(PrimitiveType::Integer, PrimitiveType::Double, true)]
-    #[case::float_to_double(PrimitiveType::Float, PrimitiveType::Double, true)]
-    #[case::date_to_timestamp_ntz(PrimitiveType::Date, PrimitiveType::TimestampNtz, true)]
-    #[case::decimal_precision(decimal(10, 2), decimal(12, 2), true)]
-    #[case::decimal_precision_and_scale(decimal(10, 2), decimal(12, 4), true)]
-    #[case::integer_to_decimal(PrimitiveType::Integer, decimal(10, 0), true)]
-    #[case::short_to_wide_decimal(PrimitiveType::Short, decimal(12, 2), true)]
-    #[case::long_to_decimal(PrimitiveType::Long, decimal(20, 0), true)]
-    #[case::long_to_narrow_decimal(PrimitiveType::Long, decimal(19, 0), false)]
-    #[case::integer_to_narrow_decimal(PrimitiveType::Integer, decimal(11, 2), false)]
-    #[case::decimal_scale_without_precision(decimal(10, 2), decimal(10, 4), false)]
-    #[case::decimal_narrowing(decimal(10, 2), decimal(8, 2), false)]
-    #[case::long_to_integer(PrimitiveType::Long, PrimitiveType::Integer, false)]
-    #[case::long_to_double(PrimitiveType::Long, PrimitiveType::Double, false)]
-    #[case::double_to_float(PrimitiveType::Double, PrimitiveType::Float, false)]
-    #[case::integer_to_string(PrimitiveType::Integer, PrimitiveType::String, false)]
-    #[case::date_to_timestamp(PrimitiveType::Date, PrimitiveType::Timestamp, false)]
-    #[case::timestamp_to_timestamp_ntz(
-        PrimitiveType::Timestamp,
-        PrimitiveType::TimestampNtz,
-        false
-    )]
-    fn type_widening_follows_the_protocol(
-        #[case] from: PrimitiveType,
-        #[case] to: PrimitiveType,
-        #[case] supported: bool,
-    ) {
-        assert_eq!(is_supported_type_widening(&from, &to), supported);
-    }
 
     #[rstest]
     #[case::top_level(
