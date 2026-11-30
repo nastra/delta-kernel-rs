@@ -237,7 +237,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Adds schema changes to validate and apply during [`build`](Self::build).
     ///
     /// Appends `changes` in call order and returns the updated builder. Each change observes the
-    /// result of prior changes. Empty input is rejected immediately.
+    /// result of prior changes. Empty input is rejected immediately. [`build`](Self::build)
+    /// rejects these changes when [`with_updated_schema`](Self::with_updated_schema) is also set.
     ///
     /// # Errors
     ///
@@ -302,9 +303,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// identified by their column-mapping ID, so keep each retained field's column-mapping
     /// metadata. A field without column-mapping metadata is new and receives a fresh ID and
     /// physical name; new fields must not carry column-mapping metadata of their own. Omitting an
-    /// existing field drops it. A retained field that omits its `delta.typeChanges` history keeps
-    /// the current history, and retained fields always keep their current Parquet field ids and
-    /// nested column-mapping ids. Repeated calls replace the previous schema.
+    /// existing field drops it. Retained fields keep their Kernel-managed metadata (type-change
+    /// history, Parquet field ids) even if `schema` omits it. Repeated calls replace the previous
+    /// schema.
     ///
     /// Supported changes are adding nullable fields, dropping fields, renaming fields, reordering
     /// fields within their struct, changing comments and other non-protocol field metadata, and
@@ -427,8 +428,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
             && self.local_state.replacement_schema.is_some()
         {
             return Err(KernelError::invalid_transaction_state(
-                "with_updated_schema cannot be combined with add_column, add_column_at, or \
-                 set_nullable in one transaction",
+                "with_updated_schema cannot be combined with incremental schema operations in \
+                 one transaction",
             ));
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
@@ -588,10 +589,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
         (effective_table_config, false)
     };
     if has_schema_changes {
-        // A schema update keeps the snapshot's clustering columns; replacing them needs a
-        // clustering-column request, which would supply the columns checked here. The stats
-        // columns come from the final configuration, so a request that also replaces
-        // `delta.dataSkippingStatsColumns` is checked against the new list.
+        // This builder cannot change clustering columns, so the snapshot's are final. Stats
+        // columns come from the final configuration, so a property change is checked too.
         validate_schema_references_retained(
             read_snapshot.table_configuration(),
             &effective_table_config,

@@ -2007,10 +2007,8 @@ mod tests {
         Ok(())
     }
 
-    /// Schema visitor callback for tests: encodes the schema stored in the `schema` pointer
-    /// (which points to a `Vec<StructField>`) into the kernel's `KernelSchemaVisitorState`,
-    /// including field metadata. Only supports primitive fields (no nested structs/arrays/maps) --
-    /// sufficient for tests.
+    /// Test schema visitor: encodes the `Vec<StructField>` behind `schema_ptr` into `state`,
+    /// including field metadata. Primitive fields only.
     extern "C" fn visit_test_schema(
         schema_ptr: *mut c_void,
         state: &mut KernelSchemaVisitorState,
