@@ -35,13 +35,15 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// mode is enabled. Non-null fields do not add `invariants`. The protocol changes only when a
 /// feature is added.
 ///
-/// [`validate_transitions`] rejects the configuration changes Java Kernel rejects. Callers cannot
-/// reach these checks yet: the update property registry rejects the column-mapping, row-tracking
-/// and IcebergCompat keys before this runs. Enabling `name` mode uses each field's current name as
-/// its physical name, since the existing data files were written with those names.
+/// [`validate_transitions`] rejects unsupported column-mapping, row-tracking and `icebergCompatV3`
+/// changes. Callers cannot reach these checks yet: the update property registry rejects the
+/// column-mapping, row-tracking and IcebergCompat keys before this runs. Enabling `name` mode uses
+/// each field's current name as its physical name, since the existing data files were written with
+/// those names.
 ///
-/// On a column-mapped table with IcebergCompat V2 or V3 enabled, array and map slots without
-/// `delta.columnMapping.nested.ids` are assigned ids.
+/// When `read_config` has IcebergCompat V2 or V3 enabled and is column-mapped (or this update
+/// enables `name` mode), array and map slots without `delta.columnMapping.nested.ids` are assigned
+/// ids. Schema changes are rejected on IcebergCompat tables, so this applies to property updates.
 ///
 /// The final configuration is checked by [`validate_final_configuration`].
 pub(super) fn prepare_update_table_metadata(
@@ -180,10 +182,10 @@ fn validate_transitions(
 /// Runs [`validate_metadata_for_write`] and [`check_no_deletion_vectors_support`].
 fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
     validate_metadata_for_write(table_config)?;
-    // Not part of `validate_metadata_for_write`: CREATE TABLE still accepts supported but inactive
-    // deletion vectors, and whether CREATE should reject them too is undecided. The final protocol
-    // retains every read-protocol feature, so this also rejects deletion vectors that only the
-    // read protocol supports.
+    // TODO: decide whether CREATE TABLE should also reject supported but inactive deletion
+    // vectors, then move this into `validate_metadata_for_write`. The final protocol retains every
+    // read-protocol feature, so this also rejects deletion vectors that only the read protocol
+    // supports.
     check_no_deletion_vectors_support(table_config)?;
     Ok(())
 }

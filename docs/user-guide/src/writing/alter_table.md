@@ -107,14 +107,15 @@ error and no commit is attempted.
 | Rule | Why |
 |------|-----|
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
-| The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. Only the added field itself is checked. Unlike CREATE TABLE, an update does not add the `invariants` feature for non-null nested fields: that feature governs `delta.invariants` annotations, not nullability. |
+| The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. Only the added field itself is checked. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
 | A top-level field name must not equal a configured materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |
 
 When the evolved schema needs a table feature that the protocol lacks, Kernel adds it and the
 commit includes a Protocol action. For example, adding a `TIMESTAMP_NTZ` column adds the
-`timestampNtz` feature. Features the table already supports are kept. See
+`timestampNtz` feature. Features the table already supports are kept. Unlike CREATE TABLE, an
+update does not add the `invariants` feature for non-null nested fields. See
 [`UpdateTableTransactionBuilder`](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html).
 
 Every schema or property change validates the whole resulting table configuration at `build()`,
