@@ -18,7 +18,7 @@ use crate::actions::{Metadata, Protocol};
 use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, LEGACY_WRITER_FEATURES,
+    ColumnMappingMode, IcebergCompatValidationContext, LEGACY_READER_FEATURES, LEGACY_WRITER_FEATURES,
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, check_no_deletion_vectors_support, assign_column_mapping_metadata,
     assign_nested_cm_ids, drop_column_mapping_metadata, ensure_domain_metadata_dependency,
@@ -418,8 +418,20 @@ fn upgrade_protocol(
     let reader_features = (protocol.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
         || !new_reader_features.is_empty())
     .then(|| {
-        let mut features = extract_enabled_reader_features(protocol);
+        // A legacy reader version implies reader features that need a matching writer version,
+        // such as `columnMapping` on reader 2 with writer 2, so keep only supported ones.
+        let mut features: Vec<_> = extract_enabled_reader_features(protocol)
+            .into_iter()
+            .filter(|feature| table_config.is_feature_supported(feature))
+            .collect();
         features.extend(new_reader_features);
+        // Also list reader-writer features that the protocol names only as writer features.
+        let orphans: Vec<_> = LEGACY_READER_FEATURES
+            .iter()
+            .filter(|feature| writer_features.contains(feature) && !features.contains(feature))
+            .cloned()
+            .collect();
+        features.extend(orphans);
         features
     });
     let min_reader_version = if reader_features.is_some() {
@@ -542,6 +554,95 @@ mod tests {
             added,
             "cdf-column-mapping-name-mode",
         );
+    }
+
+    #[rstest]
+    #[case::writer_only_feature_keeps_legacy_reader(1, collated_string_field(), 1, None)]
+    #[case::reader_writer_feature_on_reader_2_writer_2(
+        2,
+        StructField::nullable("added", DataType::TIMESTAMP_NTZ),
+        TABLE_FEATURES_MIN_READER_VERSION,
+        Some(vec![TableFeature::TimestampWithoutTimezone])
+    )]
+    fn schema_change_on_legacy_writer_2_protocol_upgrades_to_writer_7(
+        #[case] reader_version: i32,
+        #[case] added: StructField,
+        #[case] expected_reader_version: i32,
+        #[case] expected_reader_features: Option<Vec<TableFeature>>,
+    ) {
+        let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
+        let loaded = snapshot.table_configuration();
+        let read_config = TableConfiguration::try_new(
+            loaded.metadata().clone(),
+            Protocol::try_new_legacy(reader_version, 2).unwrap(),
+            loaded.table_root().clone(),
+            loaded.version(),
+        )
+        .unwrap();
+
+        let prepared = add_column(&read_config, added).unwrap();
+
+        assert!(prepared.should_emit_protocol);
+        let protocol = prepared.table_config.protocol();
+        assert_eq!(protocol.min_reader_version(), expected_reader_version);
+        assert_eq!(
+            protocol.min_writer_version(),
+            TABLE_FEATURES_MIN_WRITER_VERSION
+        );
+        assert_eq!(
+            protocol.reader_features(),
+            expected_reader_features.as_deref()
+        );
+        let writer_features = protocol.writer_features().unwrap();
+        for retained in [TableFeature::AppendOnly, TableFeature::Invariants] {
+            assert!(writer_features.contains(&retained), "{retained} was dropped");
+        }
+        assert!(!writer_features.contains(&TableFeature::ColumnMapping));
+    }
+
+    #[test]
+    fn protocol_upgrade_lists_writer_only_column_mapping_as_reader_feature() {
+        let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
+        let loaded = snapshot.table_configuration();
+        let read_config = TableConfiguration::try_new(
+            loaded.metadata().clone(),
+            Protocol::try_new_modern(
+                Vec::<TableFeature>::new(),
+                [TableFeature::AppendOnly, TableFeature::ColumnMapping],
+            )
+            .unwrap(),
+            loaded.table_root().clone(),
+            loaded.version(),
+        )
+        .unwrap();
+
+        let prepared = add_column(
+            &read_config,
+            StructField::nullable("added", DataType::TIMESTAMP_NTZ),
+        )
+        .unwrap();
+
+        let mut reader_features = prepared
+            .table_config
+            .protocol()
+            .reader_features()
+            .unwrap()
+            .to_vec();
+        reader_features.sort_by_key(|feature| feature.to_string());
+        assert_eq!(
+            reader_features,
+            [
+                TableFeature::ColumnMapping,
+                TableFeature::TimestampWithoutTimezone
+            ]
+        );
+    }
+
+    fn collated_string_field() -> StructField {
+        StructField::nullable("added", DataType::STRING).with_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(serde_json::json!({ "added": "test.ASCII_CI" })),
+        )])
     }
 
     fn assert_schema_change_derives_type_feature_and_retains_existing_features(
