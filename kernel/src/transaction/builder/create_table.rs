@@ -34,7 +34,6 @@ use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
     SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
     assign_column_mapping_metadata, auto_enable_property_driven_features,
-    check_no_deletion_vectors_support,
     ensure_domain_metadata_dependency, find_max_column_id_in_schema,
     get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
     schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
@@ -1210,7 +1209,6 @@ fn try_new_create_table<MODE: ExecutionMode>(
         &V2_VALIDATOR,
         IcebergCompatValidationContext::Write,
     )?;
-    check_no_deletion_vectors_support(&effective_table_config)?;
 
     // Run the same checks as the write path so the created table is writable.
     effective_table_config.ensure_write_supported()?;
@@ -2818,29 +2816,6 @@ mod tests {
             err.to_string().contains(expected_substring),
             "expected error mentioning '{expected_substring}', got: {err}",
         );
-    }
-
-    #[test]
-    fn iceberg_compat_v2_with_supported_deletion_vectors_is_rejected() -> KernelResult<()> {
-        let tempdir = tempfile::tempdir()?;
-        let table_path = tempdir.path().join("table");
-        std::fs::create_dir(&table_path)?;
-        let builder = CreateTableTransactionBuilder::new(
-            table_path.to_string_lossy(),
-            test_schema(),
-            "test-engine",
-            true,
-        )
-        .with_table_properties([
-            (ENABLE_ICEBERG_COMPAT_V2, "true"),
-            ("delta.feature.deletionVectors", "supported"),
-        ]);
-
-        assert_result_error_with_message(
-            builder.build(&SyncEngine::new(), Box::new(FileSystemCommitter::new())),
-            "Table features [deletionVectors] are incompatible with icebergCompatV2",
-        );
-        Ok(())
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
