@@ -1768,23 +1768,17 @@ async fn writes_after_a_schema_update_read_back_with_earlier_files(
     let latest = write_batch_to_table(&updated, engine.as_ref(), batch, HashMap::new()).await?;
     assert_eq!(latest.schema(), updated.schema());
 
-    let mut rows: Vec<(i32, String, Option<String>)> = Vec::new();
-    for batch in read_scan(&latest.clone().scan_builder().build()?, engine.clone())? {
-        assert_eq!(batch.num_columns(), 3, "the dropped column is not read");
-        let ids = batch.column(0).as_primitive::<Int32Type>();
-        let labels = batch.column(1).as_string::<i32>();
-        let extra = batch.column(2).as_struct();
-        let keys = extra.column(0).as_string::<i32>();
-        for row in 0..batch.num_rows() {
-            let k = (!extra.is_null(row) && !keys.is_null(row)).then(|| keys.value(row).into());
-            rows.push((ids.value(row), labels.value(row).into(), k));
-        }
-    }
-    rows.sort();
-    assert_eq!(
-        rows,
-        [(1, "a".into(), None), (2, "b".into(), Some("v".into()))]
-    );
+    // The dropped column is not read, and the old row reads NULL for the added field.
+    let batches = read_scan(&latest.clone().scan_builder().build()?, engine.clone())?;
+    let expected = vec![
+        "+----+-------+--------+",
+        "| id | label | extra  |",
+        "+----+-------+--------+",
+        "| 1  | a     |        |",
+        "| 2  | b     | {k: v} |",
+        "+----+-------+--------+",
+    ];
+    assert_batches_sorted_eq!(expected, &batches);
 
     // Stats of both files resolve under the renamed column, so each predicate keeps one file.
     for (value, expected_ids) in [("a", vec![1]), ("b", vec![2])] {
