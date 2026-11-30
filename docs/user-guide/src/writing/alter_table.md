@@ -191,8 +191,8 @@ properties on a data-changing write.
 
 ## Replacing the schema
 
-On a table with column mapping enabled, `with_updated_schema()` replaces the schema with the
-complete schema you supply. Column mapping gives every column a stable ID and physical name, so
+On a table with column mapping enabled and no CHECK constraints, `with_updated_schema()` replaces
+the schema with the complete schema you supply. Column mapping gives every column a stable ID and physical name, so
 Kernel can tell a renamed column from a dropped one. Start from `snapshot.schema()` and edit it.
 Keep each retained field's metadata, which carries its column-mapping ID. A field without that
 metadata is new, and omitting a field drops it.
@@ -213,8 +213,8 @@ let result = snapshot
 ```
 
 Renamed and reordered columns keep their physical names, so existing data files still read
-correctly. You cannot combine `with_updated_schema()` with `add_column()` or `set_nullable()` in
-one transaction. For the supported changes and the rules `build()` enforces, see the
+correctly. You cannot combine `with_updated_schema()` with `add_column()`, `add_column_at()`, or
+`set_nullable()` in one transaction. For the supported changes and the rules `build()` enforces, see the
 [`with_updated_schema` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html#method.with_updated_schema).
 
 ## Evolving a schema while writing
