@@ -921,30 +921,92 @@ async fn updated_schema_rejects_renaming_a_collated_field() -> delta_kernel::Res
     Ok(())
 }
 
+/// Returns `schema` with the `address` struct holding `fields` instead of its current fields.
+fn with_address_fields(
+    schema: &StructType,
+    fields: impl FnOnce(&StructType) -> Vec<StructField>,
+) -> Vec<StructField> {
+    let mut address = field(schema, "address");
+    let DataType::Struct(address_type) = address.data_type() else {
+        panic!("address is a struct");
+    };
+    address.data_type = with_fields(fields(address_type)).into();
+    schema
+        .fields()
+        .map(|f| {
+            if f.name() == "address" {
+                address.clone()
+            } else {
+                f.clone()
+            }
+        })
+        .collect()
+}
+
 #[rstest]
-#[case::drop(|s: &StructType| vec![field(s, "id"), field(s, "zip")])]
-#[case::rename(|s: &StructType| vec![field(s, "id"), field(s, "name").with_name("n"), field(s, "zip")])]
+#[case::drop(flat_schema(), "id,name", |s: &StructType| vec![field(s, "id"), field(s, "zip")], Some("name"))]
+#[case::rename(
+    flat_schema(),
+    "id,name",
+    |s: &StructType| vec![field(s, "id"), field(s, "name").with_name("n"), field(s, "zip")],
+    Some("name")
+)]
+#[case::case_only_rename(
+    flat_schema(),
+    "id,name",
+    |s: &StructType| vec![field(s, "id"), field(s, "name").with_name("Name"), field(s, "zip")],
+    Some("name")
+)]
+#[case::rename_nested_parent(
+    nested_schema(),
+    "address.city",
+    |s: &StructType| s.fields().map(|f| if f.name() == "address" { f.with_name("addr") } else { f.clone() }).collect(),
+    Some("address.city")
+)]
+#[case::rename_nested_leaf(
+    nested_schema(),
+    "address.city",
+    |s: &StructType| with_address_fields(s, |a| vec![field(a, "city").with_name("town"), field(a, "zip")]),
+    Some("address.city")
+)]
+#[case::drop_unlisted_nested_sibling(
+    nested_schema(),
+    "address.city",
+    |s: &StructType| with_address_fields(s, |a| vec![field(a, "city")]),
+    None
+)]
 #[tokio::test]
 async fn updated_schema_rejects_dropping_or_renaming_stats_columns(
+    #[case] schema: SchemaRef,
+    #[case] stats_columns: &str,
     #[case] edit: SchemaEdit,
+    #[case] rejected_column: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot = create(
         &table_path,
         engine.as_ref(),
-        flat_schema(),
+        schema,
         &[
             ("delta.columnMapping.mode", "name"),
-            ("delta.dataSkippingStatsColumns", "id,name"),
+            ("delta.dataSkippingStatsColumns", stats_columns),
         ],
         None,
     )?;
     let updated = with_fields(edit(&snapshot.schema()));
+    let Some(column) = rejected_column else {
+        let committed = update_schema(&snapshot, engine.as_ref(), updated.clone())?;
+        assert_eq!(committed.schema().as_ref(), &updated);
+        return Ok(());
+    };
     assert_update_rejected(
         &snapshot,
         engine.as_ref(),
         updated,
-        "Cannot drop or rename column 'name': it is listed in delta.dataSkippingStatsColumns",
+        &format!(
+            "Cannot drop or rename column '{column}': it is listed in \
+             delta.dataSkippingStatsColumns"
+        ),
     );
     Ok(())
 }

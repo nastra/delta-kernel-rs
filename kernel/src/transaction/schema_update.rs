@@ -476,15 +476,14 @@ pub(crate) fn validate_stats_columns_unchanged(
     Ok(())
 }
 
-/// Returns the column-mapping IDs of the struct fields along `path`, matching names
-/// case-insensitively, or `None` if the path does not resolve.
+/// Returns the column-mapping IDs of the struct fields along `path`, or `None` if the path does
+/// not resolve. Names match exactly, as in stats collection, so a case-only rename of a listed
+/// column changes the result.
 fn column_mapping_ids_at_path(schema: &StructType, path: &ColumnName) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
     let mut current = Some(schema);
     for segment in path.path() {
-        let field = current?
-            .fields()
-            .find(|field| field.name().eq_ignore_ascii_case(segment))?;
+        let field = current?.field(segment)?;
         ids.push(field.column_mapping_id()?);
         current = match field.data_type() {
             DataType::Struct(struct_type) => Some(struct_type),
