@@ -1163,6 +1163,37 @@ async fn updated_schema_rejects_container_and_type_changes(
     Ok(())
 }
 
+#[rstest]
+#[case::array_element(
+    ArrayType::new(DataType::INTEGER, false).into(),
+    ArrayType::new(DataType::INTEGER, true).into()
+)]
+#[case::map_value(
+    MapType::new(DataType::STRING, DataType::INTEGER, false).into(),
+    MapType::new(DataType::STRING, DataType::INTEGER, true).into()
+)]
+#[tokio::test]
+async fn updated_schema_loosens_container_nullability(
+    #[case] before: DataType,
+    #[case] after: DataType,
+) -> delta_kernel::Result<()> {
+    let schema = Arc::new(with_fields([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("c", before),
+    ]));
+    let (_temp_dir, table_path, engine, snapshot) = column_mapping_table(schema, &[])?;
+    let current = snapshot.schema();
+    let updated = with_fields(retype(&current, "c", after.clone()));
+    let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
+    assert_eq!(committed.version(), snapshot.version() + 1);
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(reloaded.schema(), committed.schema());
+    let c = field(&reloaded.schema(), "c");
+    assert_eq!(c.data_type(), &after);
+    assert_same_identity(&field(&current, "c"), &c);
+    Ok(())
+}
+
 #[tokio::test]
 async fn updated_schema_keeps_type_change_history_omitted_by_the_caller() -> delta_kernel::Result<()>
 {
