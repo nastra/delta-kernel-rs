@@ -4612,4 +4612,45 @@ mod test {
             assert!(result.is_ok(), "expected Ok, got {result:?}");
         }
     }
+
+    #[rstest]
+    #[case::reader_1_writer_5((1, 5), false)]
+    #[case::reader_1_writer_6((1, 6), false)]
+    #[case::reader_2_writer_5((2, 5), true)]
+    #[case::reader_2_writer_6((2, 6), true)]
+    fn protocol_with_features_added_keeps_only_supported_implied_features(
+        #[case] (reader_version, writer_version): (i32, i32),
+        #[case] column_mapping_supported: bool,
+    ) {
+        let (_engine, snapshot, _tempdir) =
+            crate::unit_test_utils::load_test_table("table-without-dv-small").unwrap();
+        let protocol = Protocol::try_new_legacy(reader_version, writer_version).unwrap();
+        let config = TableConfiguration::try_new_from(
+            snapshot.table_configuration(),
+            None,
+            Some(protocol),
+            snapshot.version(),
+        )
+        .unwrap();
+        let column_mapping = TableFeature::ColumnMapping;
+
+        // A reader-writer feature moves the protocol to reader version 3.
+        let ntz = TableFeature::TimestampWithoutTimezone;
+        let upgraded = config
+            .protocol_with_features_added(vec![ntz.clone()], vec![ntz])
+            .unwrap();
+        assert_eq!(upgraded.min_reader_version(), 3);
+        assert_eq!(upgraded.min_writer_version(), 7);
+        let has = |features: Option<&[TableFeature]>| features.unwrap().contains(&column_mapping);
+        assert_eq!(has(upgraded.writer_features()), column_mapping_supported);
+        assert_eq!(has(upgraded.reader_features()), column_mapping_supported);
+
+        // A writer-only feature keeps the legacy reader version.
+        let upgraded = config
+            .protocol_with_features_added(vec![], vec![TableFeature::DomainMetadata])
+            .unwrap();
+        assert_eq!(upgraded.min_reader_version(), reader_version);
+        assert_eq!(upgraded.reader_features(), None);
+        assert_eq!(has(upgraded.writer_features()), column_mapping_supported);
+    }
 }
