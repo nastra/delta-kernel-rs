@@ -45,13 +45,14 @@ fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<
     else {
         return Ok(());
     };
-    check_universal_format(
+    validate_universal_format_value(
         value,
         table_config.enabled_iceberg_compat_features().count(),
     )
 }
 
-fn check_universal_format(value: &str, enabled_compat_count: usize) -> KernelResult<()> {
+/// Validates an `enabledFormats` value given how many IcebergCompat versions are enabled.
+fn validate_universal_format_value(value: &str, enabled_compat_count: usize) -> KernelResult<()> {
     // Trailing empty segments are dropped, so `iceberg,` is valid.
     let formats: Vec<&str> = value
         .trim_end_matches(',')
@@ -72,7 +73,8 @@ fn check_universal_format(value: &str, enabled_compat_count: usize) -> KernelRes
     if iceberg_enabled && enabled_compat_count == 0 {
         return Err(KernelError::generic(format!(
             "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': One of {} \
-             must be set to \"true\" to enable iceberg uniform format.",
+             must be enabled, with the property set to \"true\" and the table feature \
+             supported, to enable iceberg uniform format.",
             compat_keys.join(" or ")
         )));
     }
@@ -141,7 +143,7 @@ mod tests {
     #[case::iceberg_without_compat_version(
         "iceberg",
         0,
-        Some("must be set to \"true\" to enable iceberg uniform format")
+        Some("must be enabled, with the property set to \"true\" and the table feature supported")
     )]
     #[case::both_compat_versions(
         "iceberg",
@@ -156,12 +158,12 @@ mod tests {
         2,
         Some("cannot be enabled at the same time")
     )]
-    fn check_universal_format_checks_formats_and_compat_versions(
+    fn validate_universal_format_value_checks_formats_and_compat_versions(
         #[case] formats: &str,
         #[case] enabled_compat_count: usize,
         #[case] expected_error: Option<&str>,
     ) {
-        let result = check_universal_format(formats, enabled_compat_count);
+        let result = validate_universal_format_value(formats, enabled_compat_count);
         match expected_error {
             Some(expected) => assert_result_error_with_message(result, expected),
             None => result.unwrap(),

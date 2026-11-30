@@ -631,7 +631,7 @@ mod tests {
     #[case::enable_iceberg_compat_v3(&[], &[(ENABLE_ICEBERG_COMPAT_V3, Some("true"))], false, "Cannot enable delta.enableIcebergCompatV3 on an existing table")]
     #[case::disable_iceberg_compat_v3(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], &[(ENABLE_ICEBERG_COMPAT_V3, Some("false"))], false, "Disabling delta.enableIcebergCompatV3 on an existing table is not allowed")]
     #[case::row_tracking_name_missing(&[(ENABLE_ROW_TRACKING, "true")], &[(MATERIALIZED_ROW_ID_COLUMN_NAME, None)], false, "Row tracking is enabled but the materialized column name")]
-    #[case::uniform_without_iceberg_compat(&[], &[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg"))], false, "must be set to \"true\" to enable iceberg uniform format")]
+    #[case::uniform_without_iceberg_compat(&[], &[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg"))], false, "to enable iceberg uniform format")]
     fn unsupported_update_is_rejected(
         #[case] create_properties: &[(&str, &str)],
         #[case] changes: &[(&str, Option<&str>)],
@@ -712,7 +712,7 @@ mod tests {
         );
         assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, false),
-            "must be set to \"true\" to enable iceberg uniform format",
+            "to enable iceberg uniform format",
         );
     }
 
@@ -854,7 +854,7 @@ mod tests {
     #[case::v2_enabled(&[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg"))], None)]
     #[case::v2_disabled(
         &[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg")), (ENABLE_ICEBERG_COMPAT_V2, Some("false"))],
-        Some("must be set to \"true\" to enable iceberg uniform format")
+        Some("to enable iceberg uniform format")
     )]
     fn universal_format_requires_exactly_one_iceberg_compat_version(
         #[case] changes: &[(&str, Option<&str>)],
