@@ -2,8 +2,9 @@
 //!
 //! Each `delta.enableIcebergCompatV{N}` version owns a submodule (currently
 //! [`v2`] and [`v3`]), and exposes a single
-//! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. Callers feed that
-//! constant and the validation context to [`validate_iceberg_compat_if_needed`].
+//! `pub(crate) const V{N}_VALIDATOR: IcebergCompatValidator`. [`validate_iceberg_compat`] runs
+//! the V2 and V3 validators in a validation context; the dev-only V4 validator is fed to
+//! [`validate_iceberg_compat_if_needed`] directly.
 
 pub(crate) mod universal_format;
 pub(crate) mod v2;
@@ -27,7 +28,7 @@ pub(crate) enum IcebergCompatVersion {
 }
 
 impl IcebergCompatVersion {
-    pub(crate) fn as_table_feature(&self) -> TableFeature {
+    pub(super) fn as_table_feature(&self) -> TableFeature {
         match self {
             Self::V2 => TableFeature::IcebergCompatV2,
             Self::V3 => TableFeature::IcebergCompatV3,
@@ -102,14 +103,32 @@ impl IcebergCompatCheck {
 /// Pairs an [`IcebergCompatVersion`] with the ordered list of invariants that
 /// run when that version is enabled.
 pub(crate) struct IcebergCompatValidator {
-    pub(crate) version: IcebergCompatVersion,
+    pub(super) version: IcebergCompatVersion,
     pub(super) checks: &'static [IcebergCompatCheck],
 }
 
-/// The IcebergCompat versions that metadata writes validate and that
-/// [`TableConfiguration::enabled_iceberg_compat_features`] reports.
-pub(crate) const ICEBERG_COMPAT_VALIDATORS: [&IcebergCompatValidator; 2] =
+/// The IcebergCompat versions that [`validate_iceberg_compat`] validates and that
+/// [`iceberg_compat_features`] lists.
+const ICEBERG_COMPAT_VALIDATORS: [&IcebergCompatValidator; 2] =
     [&v2::V2_VALIDATOR, &v3::V3_VALIDATOR];
+
+/// The features of the IcebergCompat versions in [`ICEBERG_COMPAT_VALIDATORS`].
+pub(crate) fn iceberg_compat_features() -> impl Iterator<Item = TableFeature> {
+    ICEBERG_COMPAT_VALIDATORS
+        .into_iter()
+        .map(|validator| validator.version.as_table_feature())
+}
+
+/// Runs the checks of every enabled IcebergCompat version in [`ICEBERG_COMPAT_VALIDATORS`] that
+/// apply in `context`.
+pub(crate) fn validate_iceberg_compat(
+    tc: &TableConfiguration,
+    context: IcebergCompatValidationContext,
+) -> KernelResult<()> {
+    ICEBERG_COMPAT_VALIDATORS
+        .into_iter()
+        .try_for_each(|validator| validate_iceberg_compat_if_needed(tc, validator, context))
+}
 
 pub(crate) fn validate_iceberg_compat_if_needed(
     tc: &TableConfiguration,

@@ -15,8 +15,7 @@ use crate::schema::StructField;
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ICEBERG_COMPAT_VALIDATORS, IcebergCompatValidationContext, Operation, TableFeature,
-    validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, Operation, TableFeature, validate_iceberg_compat,
 };
 use crate::table_properties::{
     DELTA_PROPERTY_PREFIX, is_delta_property_key, validate_and_normalize_property_for_update,
@@ -459,13 +458,10 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let effective_table_config = read_snapshot.table_configuration().clone();
 
-    for validator in ICEBERG_COMPAT_VALIDATORS {
-        validate_iceberg_compat_if_needed(
-            &effective_table_config,
-            validator,
-            IcebergCompatValidationContext::Write,
-        )?;
-    }
+    validate_iceberg_compat(
+        &effective_table_config,
+        IcebergCompatValidationContext::Write,
+    )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_schema_changes = schema_changes.is_some();

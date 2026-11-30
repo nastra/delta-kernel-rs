@@ -21,8 +21,10 @@ pub(crate) use geospatial::validate_geospatial_feature_support;
 pub(crate) use iceberg_compat::universal_format::validate_universal_format;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use iceberg_compat::v4::V4_VALIDATOR;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+pub(crate) use iceberg_compat::validate_iceberg_compat_if_needed;
 pub(crate) use iceberg_compat::{
-    ICEBERG_COMPAT_VALIDATORS, IcebergCompatValidationContext, validate_iceberg_compat_if_needed,
+    IcebergCompatValidationContext, iceberg_compat_features, validate_iceberg_compat,
 };
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};

@@ -31,19 +31,19 @@ use crate::schema::{
     ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, SchemaRef, StructField, StructType,
     is_null_count_only_file_sub_field, schema_has_invariants, validate_column_defaults_metadata,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::table_features::V4_VALIDATOR;
 #[cfg(feature = "geo-type-in-dev")]
 use crate::table_features::validate_geospatial_feature_support;
 use crate::table_features::{
-    ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType, ICEBERG_COMPAT_VALIDATORS,
+    ColumnMappingMode, EnablementCheck, FeatureRequirement, FeatureType,
     IcebergCompatValidationContext, KernelSupport, LEGACY_WRITER_FEATURES,
     MAX_VALID_WRITER_VERSION, MIN_VALID_RW_VERSION, Operation, TABLE_FEATURES_MIN_READER_VERSION,
     TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature, check_reader_version_range,
     column_mapping_mode, extract_enabled_reader_features, get_any_level_column_physical_name,
-    validate_iceberg_compat_if_needed, validate_timestamp_ntz_feature_support,
+    iceberg_compat_features, validate_iceberg_compat, validate_timestamp_ntz_feature_support,
     validate_universal_format,
 };
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::table_features::{V4_VALIDATOR, validate_iceberg_compat_if_needed};
 use crate::table_properties::{
     COLUMN_MAPPING_MODE, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
     MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties,
@@ -467,13 +467,10 @@ impl TableConfiguration {
         // Reject tables with geo-typed columns that don't declare the `geospatial` feature.
         #[cfg(feature = "geo-type-in-dev")]
         validate_geospatial_feature_support(&table_config)?;
-        for validator in ICEBERG_COMPAT_VALIDATORS {
-            validate_iceberg_compat_if_needed(
-                &table_config,
-                validator,
-                IcebergCompatValidationContext::TableConfiguration,
-            )?;
-        }
+        validate_iceberg_compat(
+            &table_config,
+            IcebergCompatValidationContext::TableConfiguration,
+        )?;
         #[cfg(feature = "adaptive-metadata-in-dev")]
         validate_iceberg_compat_if_needed(
             &table_config,
@@ -1338,9 +1335,7 @@ impl TableConfiguration {
             MetadataWrite::CreateTable => IcebergCompatValidationContext::Write,
             MetadataWrite::UpdateTable => IcebergCompatValidationContext::MetadataUpdate,
         };
-        for validator in ICEBERG_COMPAT_VALIDATORS {
-            validate_iceberg_compat_if_needed(self, validator, context)?;
-        }
+        validate_iceberg_compat(self, context)?;
         validate_universal_format(self)?;
         self.validate_row_tracking_column_names()?;
         Ok(())
@@ -1534,10 +1529,7 @@ impl TableConfiguration {
     pub(crate) fn enabled_iceberg_compat_features(
         &self,
     ) -> impl Iterator<Item = TableFeature> + '_ {
-        ICEBERG_COMPAT_VALIDATORS
-            .into_iter()
-            .map(|validator| validator.version.as_table_feature())
-            .filter(|feature| self.is_feature_enabled(feature))
+        iceberg_compat_features().filter(|feature| self.is_feature_enabled(feature))
     }
 
     /// Returns true when the table requires every AddFile to carry a non-null
