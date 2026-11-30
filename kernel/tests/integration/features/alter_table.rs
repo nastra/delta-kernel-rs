@@ -987,6 +987,51 @@ async fn add_column_on_legacy_protocol_commits_writer_7_protocol(
     Ok(())
 }
 
+/// Adding a writer-only feature to a reader version 3 table keeps its existing reader features.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_only_feature_on_reader_3_table_keeps_existing_reader_features(
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[
+            ("delta.enableDeletionVectors", "true"),
+            ("delta.columnMapping.mode", "name"),
+        ],
+    )?;
+    let before = snapshot.table_configuration().protocol().clone();
+    assert_eq!(before.min_reader_version(), 3);
+    let before_reader_features = before.reader_features().unwrap().to_vec();
+    assert!(before_reader_features.contains(&TableFeature::DeletionVectors));
+    assert!(before_reader_features.contains(&TableFeature::ColumnMapping));
+
+    let post_commit = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(collated_string_field("added"))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    then.apply(post_commit, engine.as_ref())?;
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let protocol = reloaded.table_configuration().protocol();
+    assert_eq!(protocol.min_reader_version(), 3);
+    assert_eq!(
+        protocol.reader_features().unwrap(),
+        &before_reader_features[..]
+    );
+    let writer_features = protocol.writer_features().unwrap();
+    assert!(writer_features.contains(&TableFeature::Collations));
+    for feature in before.writer_features().unwrap() {
+        assert!(writer_features.contains(feature), "lost {feature}");
+    }
+    Ok(())
+}
+
 /// Back-to-back alters with a checkpoint in between, then a write against the evolved schema.
 /// Exercises: create (v0) → alter add A (v1) → checkpoint at v1 → alter add B (v2) → write
 /// row with values in both new columns (v3) → reload. The reload must rebuild the snapshot
