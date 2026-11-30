@@ -16,9 +16,8 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, max_column_id_seed, missing_max_column_id,
-    physical_to_logical_column_name_and_type, try_assign_flat_column_mapping_info,
-    validate_max_column_id_property,
+    ColumnIdAllocator, ColumnMappingMode, TableFeature, physical_to_logical_column_name_and_type,
+    try_assign_flat_column_mapping_info,
 };
 use crate::transaction::schema_evolution::{
     describe_new_field, metadata_with_schema, reject_metadata_columns, validate_new_field,
@@ -52,12 +51,10 @@ pub(crate) fn evolve_metadata_to_schema(
         )
     );
     let current_schema = table_config.logical_schema();
-    let configured_max_column_id = table_config
-        .table_properties()
-        .column_mapping_max_column_id
-        .ok_or_else(missing_max_column_id)?;
-    validate_max_column_id_property(configured_max_column_id)?;
-    let mut max_column_id = max_column_id_seed(configured_max_column_id, &current_schema);
+    let mut column_ids = ColumnIdAllocator::try_new(
+        table_config.table_properties().column_mapping_max_column_id,
+        &current_schema,
+    )?;
 
     // Dropping every column would leave a table that can no longer be scanned, and re-added columns
     // get fresh identities, so the data would be lost.
@@ -89,7 +86,7 @@ pub(crate) fn evolve_metadata_to_schema(
     for_each_column_field(schema, |field| {
         reject_caller_assigned_column_mapping_metadata(field, &current_fields)
     })?;
-    let schema = assign_field_identities(schema, &current_fields, &mut max_column_id)?;
+    let schema = assign_field_identities(schema, &current_fields, &mut column_ids)?;
     let diff = SchemaDiff::new(&current_schema, &schema)
         .map_err(|e| KernelError::schema(format!("Invalid schema update: {e}")))?;
     // Updates first: a field moved into an added struct is reported as a move, not as an addition.
@@ -109,8 +106,7 @@ pub(crate) fn evolve_metadata_to_schema(
         table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
     )?;
 
-    let new_max_column_id = (max_column_id > configured_max_column_id).then_some(max_column_id);
-    metadata_with_schema(table_config, Arc::new(schema), new_max_column_id)
+    metadata_with_schema(table_config, Arc::new(schema), column_ids.grown())
 }
 
 /// Rejects a schema change after which a column reference of the final table configuration no
@@ -195,7 +191,7 @@ fn reject_caller_assigned_column_mapping_metadata(
 /// field.
 ///
 /// A field without a column-mapping ID is new: it and its nested fields get fresh IDs and physical
-/// names, advancing `max_column_id`. A retained field keeps its identity and takes the current
+/// names from `column_ids`. A retained field keeps its identity and takes the current
 /// field's Parquet field ids and nested column-mapping ids, so a caller's copy can neither drop nor
 /// change them. A retained field that omits its `delta.typeChanges` history keeps the current one:
 /// the protocol requires writers to preserve it, and a caller-built schema may not carry it. A
@@ -203,7 +199,7 @@ fn reject_caller_assigned_column_mapping_metadata(
 fn assign_field_identities(
     schema: &StructType,
     current_fields: &HashMap<i64, &StructField>,
-    max_column_id: &mut i64,
+    column_ids: &mut ColumnIdAllocator,
 ) -> KernelResult<StructType> {
     let fields = schema
         .fields()
@@ -211,14 +207,14 @@ fn assign_field_identities(
             // Retained fields skip `try_assign_flat_column_mapping_info`, which rejects the
             // Kernel-maintained nested ids they may carry.
             let Some(id) = field.column_mapping_id() else {
-                return try_assign_flat_column_mapping_info(field, max_column_id);
+                return try_assign_flat_column_mapping_info(field, column_ids.max_id_mut()?);
             };
             let mut field = field.clone();
             if let Some(current) = current_fields.get(&id) {
                 inherit_kernel_managed_metadata(&mut field, current);
             }
             field.data_type =
-                assign_identities_in_type(&field.data_type, current_fields, max_column_id)?;
+                assign_identities_in_type(&field.data_type, current_fields, column_ids)?;
             Ok(field)
         })
         .collect::<KernelResult<Vec<_>>>()?;
@@ -228,20 +224,20 @@ fn assign_field_identities(
 fn assign_identities_in_type(
     data_type: &DataType,
     current_fields: &HashMap<i64, &StructField>,
-    max_column_id: &mut i64,
+    column_ids: &mut ColumnIdAllocator,
 ) -> KernelResult<DataType> {
     Ok(match data_type {
         DataType::Struct(struct_type) => {
-            assign_field_identities(struct_type, current_fields, max_column_id)?.into()
+            assign_field_identities(struct_type, current_fields, column_ids)?.into()
         }
         DataType::Array(array_type) => ArrayType::new(
-            assign_identities_in_type(array_type.element_type(), current_fields, max_column_id)?,
+            assign_identities_in_type(array_type.element_type(), current_fields, column_ids)?,
             array_type.contains_null(),
         )
         .into(),
         DataType::Map(map_type) => MapType::new(
-            assign_identities_in_type(map_type.key_type(), current_fields, max_column_id)?,
-            assign_identities_in_type(map_type.value_type(), current_fields, max_column_id)?,
+            assign_identities_in_type(map_type.key_type(), current_fields, column_ids)?,
+            assign_identities_in_type(map_type.value_type(), current_fields, column_ids)?,
             map_type.value_contains_null(),
         )
         .into(),

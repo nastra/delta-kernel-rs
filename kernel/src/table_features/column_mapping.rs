@@ -59,29 +59,52 @@ pub(crate) fn validate_column_mapping_id(id: i64) -> KernelResult<()> {
     )))
 }
 
-/// Rejects a persisted `delta.columnMapping.maxColumnId` outside the protocol's 32-bit
-/// non-negative range, which indicates a non-conforming writer.
-pub(crate) fn validate_max_column_id_property(id: i64) -> KernelResult<()> {
-    validate_column_mapping_id(id).map_err(|e| {
-        KernelError::invalid_protocol(format!(
-            "Table property `delta.columnMapping.maxColumnId`: {e}"
-        ))
-    })
+/// Allocates column-mapping IDs for the fields a schema change adds to an existing table.
+///
+/// New IDs start above `delta.columnMapping.maxColumnId` and above every ID in the current schema,
+/// in case a non-conforming writer left the property stale. [`Self::grown`] returns the value to
+/// persist.
+pub(crate) struct ColumnIdAllocator {
+    configured: Option<i64>,
+    max_id: Option<i64>,
 }
 
-/// The error for a column-mapping table without `delta.columnMapping.maxColumnId`.
-pub(crate) fn missing_max_column_id() -> KernelError {
-    KernelError::invalid_protocol(
-        "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in table \
-         properties",
-    )
-}
+impl ColumnIdAllocator {
+    /// Creates an allocator for a table whose `delta.columnMapping.maxColumnId` is `configured`
+    /// and whose current schema is `schema`.
+    ///
+    /// Rejects a `configured` value outside the protocol's 32-bit non-negative range. A missing
+    /// value is reported by [`Self::max_id_mut`], when a new field first needs an ID.
+    pub(crate) fn try_new(configured: Option<i64>, schema: &StructType) -> KernelResult<Self> {
+        if let Some(configured) = configured {
+            validate_column_mapping_id(configured).map_err(|e| {
+                KernelError::invalid_protocol(format!(
+                    "Table property `delta.columnMapping.maxColumnId`: {e}"
+                ))
+            })?;
+        }
+        Ok(Self {
+            configured,
+            max_id: configured.map(|configured| {
+                configured.max(find_max_column_id_in_schema(schema).unwrap_or(0))
+            }),
+        })
+    }
 
-/// Returns the largest column-mapping ID that existing or dropped fields may use: the configured
-/// `delta.columnMapping.maxColumnId`, raised to the largest ID in `schema` in case a
-/// non-conforming writer left the property stale. New fields get IDs above it.
-pub(crate) fn max_column_id_seed(configured: i64, schema: &StructType) -> i64 {
-    configured.max(find_max_column_id_in_schema(schema).unwrap_or(0))
+    /// Returns the largest ID in use, for [`try_assign_flat_column_mapping_info`] to advance.
+    pub(crate) fn max_id_mut(&mut self) -> KernelResult<&mut i64> {
+        self.max_id.as_mut().ok_or_else(|| {
+            KernelError::invalid_protocol(
+                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in \
+                 table properties",
+            )
+        })
+    }
+
+    /// Returns the `delta.columnMapping.maxColumnId` to persist, or `None` if it is unchanged.
+    pub(crate) fn grown(&self) -> Option<i64> {
+        self.max_id.filter(|max_id| Some(*max_id) > self.configured)
+    }
 }
 
 /// Determine the column mapping mode for a table based on the [`Protocol`] and [`TableProperties`]
@@ -1162,6 +1185,67 @@ mod tests {
         test_deep_nested_schema_missing_leaf_cm,
     };
     use crate::utils::FoldWithOption as _;
+
+    fn schema_with_max_id(id: i64) -> StructType {
+        StructType::try_new(
+            [StructField::nullable("a", DataType::INTEGER).add_metadata([
+                ("delta.columnMapping.id", MetadataValue::Number(id)),
+                (
+                    "delta.columnMapping.physicalName",
+                    MetadataValue::String("col-a".into()),
+                ),
+            ])],
+        )
+        .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::unchanged(5, 3, 0, None)]
+    #[case::allocated(5, 3, 2, Some(7))]
+    // A stale property below the schema's largest ID is raised even without new fields.
+    #[case::stale_property(2, 4, 0, Some(4))]
+    #[case::stale_property_and_allocated(2, 4, 1, Some(5))]
+    fn column_id_allocator_starts_above_property_and_schema(
+        #[case] configured: i64,
+        #[case] schema_max_id: i64,
+        #[case] allocations: usize,
+        #[case] expected: Option<i64>,
+    ) {
+        let mut ids =
+            ColumnIdAllocator::try_new(Some(configured), &schema_with_max_id(schema_max_id))
+                .unwrap();
+        for _ in 0..allocations {
+            let field = StructField::nullable("new", DataType::STRING);
+            try_assign_flat_column_mapping_info(&field, ids.max_id_mut().unwrap()).unwrap();
+        }
+        assert_eq!(ids.grown(), expected);
+    }
+
+    #[rstest::rstest]
+    fn column_id_allocator_rejects_out_of_range_property(
+        #[values(-1, i64::from(i32::MAX) + 1)] configured: i64,
+    ) {
+        let error = ColumnIdAllocator::try_new(Some(configured), &schema_with_max_id(1))
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("delta.columnMapping.maxColumnId"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn column_id_allocator_without_property_fails_only_on_allocation() {
+        let mut ids = ColumnIdAllocator::try_new(None, &schema_with_max_id(1)).unwrap();
+        assert_eq!(ids.grown(), None);
+        let error = ids.max_id_mut().unwrap_err();
+        assert!(
+            error.to_string().contains("maxColumnId is not set"),
+            "{error}"
+        );
+    }
 
     #[cfg(feature = "udt-in-dev")]
     #[rstest::rstest]

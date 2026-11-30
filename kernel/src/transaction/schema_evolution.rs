@@ -1,7 +1,6 @@
 //! This module defines the [`SchemaOperation`] enum and functions that validate and
 //! apply schema changes to produce an evolved schema.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
@@ -14,9 +13,8 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, max_column_id_seed, missing_max_column_id,
-    schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_max_column_id_property,
+    ColumnIdAllocator, ColumnMappingMode, TableFeature, schema_has_column_mapping_metadata,
+    strip_stray_column_mapping_metadata, try_assign_flat_column_mapping_info,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, for_each_column_field_in, transform_output_type};
@@ -165,21 +163,10 @@ pub(crate) fn apply_schema_operations(
     current_max_column_id: Option<i64>,
     cdf_enabled: bool,
 ) -> KernelResult<SchemaEvolutionResult> {
-    let cm_enabled = column_mapping_mode != ColumnMappingMode::None;
-
-    // Reject a persisted seed that already violates the protocol's 32-bit non-negative bound
-    // before it propagates into the allocator. A negative or above-i32::MAX seed almost
-    // certainly indicates a non-conforming writer; bail out rather than silently letting the
-    // allocator either trip the per-field validator on every preserved sibling or produce
-    // out-of-range fresh ids.
-    if let Some(seed) = current_max_column_id {
-        validate_max_column_id_property(seed)?;
-    }
-    let mut max_id = if cm_enabled {
-        current_max_column_id.map(|configured| max_column_id_seed(configured, &schema))
-    } else {
-        current_max_column_id
-    };
+    // Only column-mapping tables assign IDs. The property is still validated on other tables,
+    // where an out-of-range value indicates a non-conforming writer.
+    let column_ids = ColumnIdAllocator::try_new(current_max_column_id, &schema)?;
+    let mut column_ids = (column_mapping_mode != ColumnMappingMode::None).then_some(column_ids);
 
     for op in operations {
         let mut root = DataType::from(schema);
@@ -190,17 +177,17 @@ pub(crate) fn apply_schema_operations(
                 validate_new_field(&field, &ColumnName::new(field_path))?;
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
-                let field = if cm_enabled {
-                    let id = max_id.as_mut().ok_or_else(missing_max_column_id)?;
+                let field = match column_ids.as_mut() {
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
-                    try_assign_flat_column_mapping_info(&field, id)?
-                } else {
+                    Some(column_ids) => {
+                        try_assign_flat_column_mapping_info(&field, column_ids.max_id_mut()?)?
+                    }
                     // `evolve_metadata` strips column-mapping annotations introduced into a
                     // mapping-disabled table whose original schema had none. Existing residual
                     // annotations are preserved.
-                    field
+                    None => field,
                 };
                 add_field(
                     root.struct_at_path(parent_path)?,
@@ -229,17 +216,7 @@ pub(crate) fn apply_schema_operations(
 
     validate_schema(&schema, column_mapping_mode, cdf_enabled)?;
 
-    // `max_id` is only ever incremented by `try_assign_flat_column_mapping_info`. If it grew,
-    // the new value must be persisted; if it went backwards, that's a bug.
-    let new_max_column_id = match max_id.cmp(&current_max_column_id) {
-        Ordering::Greater => max_id,
-        Ordering::Equal => None,
-        Ordering::Less => {
-            return Err(KernelError::internal_error(
-                "max column ID went backwards during schema evolution",
-            ));
-        }
-    };
+    let new_max_column_id = column_ids.as_ref().and_then(ColumnIdAllocator::grown);
     Ok(SchemaEvolutionResult {
         schema: schema.into(),
         new_max_column_id,
