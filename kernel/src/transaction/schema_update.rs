@@ -14,9 +14,7 @@ use crate::actions::Metadata;
 use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{
-    ArrayType, ColumnMetadataKey, DataType, MapType, SchemaRef, StructField, StructType,
-};
+use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
@@ -29,7 +27,7 @@ use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::{FoldWithOption as _, require};
 use crate::{KernelError, KernelResult};
 
-/// Replaces the table schema with `schema` and returns the evolved metadata and logical schema.
+/// Replaces the table schema with `schema` and returns the evolved metadata.
 ///
 /// Supported changes are nullable field additions, drops, renames, reordering within a struct,
 /// non-protocol metadata changes such as comments, and nullability relaxation. Existing fields
@@ -41,7 +39,7 @@ use crate::{KernelError, KernelResult};
 pub(crate) fn evolve_metadata_to_schema(
     table_config: &TableConfiguration,
     schema: &StructType,
-) -> KernelResult<(Metadata, SchemaRef)> {
+) -> KernelResult<Metadata> {
     let column_mapping_mode = table_config.column_mapping_mode();
     // Without column mapping, fields have no stable identity across renames and drops.
     require!(
@@ -132,23 +130,44 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
 
     let new_max_column_id = (max_column_id > configured_max_column_id).then_some(max_column_id);
-    let schema = Arc::new(schema);
     let metadata = table_config
         .metadata()
         .clone()
-        .with_schema(schema.clone())?
+        .with_schema(Arc::new(schema))?
         .fold_with(new_max_column_id, |metadata, id| {
             metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
         });
-    Ok((metadata, schema))
+    Ok(metadata)
 }
 
-/// Rejects an updated table configuration whose schema no longer contains every clustering column.
+/// Rejects a schema change after which a column reference of the final table configuration no
+/// longer resolves to the same field.
 ///
 /// `physical_clustering_columns` are the clustering columns in effect after the transaction, by
 /// physical name. Renaming a clustering column keeps its physical name and therefore its
 /// clustering reference; dropping it would leave a dangling reference.
-pub(crate) fn validate_clustering_columns_retained(
+/// `delta.dataSkippingStatsColumns` names columns by logical path, so its entries must not be
+/// dropped or renamed.
+pub(crate) fn validate_schema_references_retained(
+    read_config: &TableConfiguration,
+    final_config: &TableConfiguration,
+    physical_clustering_columns: Option<&[ColumnName]>,
+) -> KernelResult<()> {
+    if let Some(columns) = physical_clustering_columns {
+        validate_clustering_columns_retained(read_config, final_config, columns)?;
+    }
+    if let Some(columns) = &final_config.table_properties().data_skipping_stats_columns {
+        validate_stats_columns_unchanged(
+            columns,
+            &read_config.logical_schema(),
+            &final_config.logical_schema(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Rejects an updated table configuration whose schema no longer contains every clustering column.
+fn validate_clustering_columns_retained(
     read_config: &TableConfiguration,
     updated_config: &TableConfiguration,
     physical_clustering_columns: &[ColumnName],
@@ -462,9 +481,8 @@ fn validate_partition_columns_unchanged(
     Ok(())
 }
 
-/// Rejects dropping or renaming a column listed in `delta.dataSkippingStatsColumns`, which names
-/// columns by logical path.
-pub(crate) fn validate_stats_columns_unchanged(
+/// Rejects dropping or renaming a column listed in `delta.dataSkippingStatsColumns`.
+fn validate_stats_columns_unchanged(
     columns: &[ColumnName],
     current_schema: &StructType,
     schema: &StructType,

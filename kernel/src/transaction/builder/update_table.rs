@@ -24,8 +24,7 @@ use crate::table_properties::{
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
 use crate::transaction::schema_update::{
-    evolve_metadata_to_schema, validate_clustering_columns_retained,
-    validate_stats_columns_unchanged,
+    evolve_metadata_to_schema, validate_schema_references_retained,
 };
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
@@ -540,20 +539,15 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_schema_changes = schema_change.is_some();
-    let has_updated_schema = matches!(schema_change, Some(SchemaChange::Replace(_)));
     if has_schema_changes {
         ensure_schema_changes_supported(&effective_table_config)?;
     }
-    // The evolved schema of a complete-schema update, kept for the stats-column check below.
-    let mut replaced_schema = None;
     let metadata = match schema_change {
         Some(SchemaChange::Operations(changes)) => {
             evolve_metadata(&effective_table_config, changes)?.0
         }
         Some(SchemaChange::Replace(schema)) => {
-            let (metadata, schema) = evolve_metadata_to_schema(&effective_table_config, &schema)?;
-            replaced_schema = Some(schema);
-            metadata
+            evolve_metadata_to_schema(&effective_table_config, &schema)?
         }
         // `validate` rejects a conflicting request before the builder state is consumed.
         Some(SchemaChange::Conflict) => {
@@ -596,20 +590,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
     } else {
         metadata
     };
-    if let Some(schema) = &replaced_schema {
-        // Checked against the final configuration, so a request that also replaces
-        // `delta.dataSkippingStatsColumns` is validated against the new list.
-        if let Some(columns) = &metadata
-            .parse_table_properties()
-            .data_skipping_stats_columns
-        {
-            validate_stats_columns_unchanged(
-                columns,
-                &effective_table_config.logical_schema(),
-                schema,
-            )?;
-        }
-    }
     let (effective_table_config, should_emit_protocol) = if should_emit_metadata {
         let prepared =
             prepare_update_table_metadata(&effective_table_config, metadata, has_schema_changes)?;
@@ -617,14 +597,15 @@ fn try_new_update_table<MODE: ExecutionMode>(
     } else {
         (effective_table_config, false)
     };
-    // A schema update keeps the snapshot's clustering columns, so each must still resolve.
-    // Replacing or clearing them in the same transaction requires a clustering-column request,
-    // which would supply the columns validated here.
-    if let Some(columns) = clustering_columns.as_deref().filter(|_| has_updated_schema) {
-        validate_clustering_columns_retained(
+    if has_schema_changes {
+        // A schema update keeps the snapshot's clustering columns; replacing them needs a
+        // clustering-column request, which would supply the columns checked here. The stats
+        // columns come from the final configuration, so a request that also replaces
+        // `delta.dataSkippingStatsColumns` is checked against the new list.
+        validate_schema_references_retained(
             read_snapshot.table_configuration(),
             &effective_table_config,
-            columns,
+            clustering_columns.as_deref(),
         )?;
     }
 
