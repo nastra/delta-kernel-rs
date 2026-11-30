@@ -1649,9 +1649,18 @@ async fn updated_schema_is_rejected_on_tables_with_check_constraints(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MaxIdEdit {
+    Add,
+    Drop,
+    Rename,
+}
+
+/// The hand-written table's largest column-mapping id is 2. A stale property below it is raised,
+/// even when no field is added.
 #[rstest]
-#[case::stale_property(Some("1"), Ok(3))]
-#[case::current_property(Some("5"), Ok(6))]
+#[case::stale_property(Some("1"), Ok(2))]
+#[case::current_property(Some("5"), Ok(5))]
 #[case::missing_property(None, Err("delta.columnMapping.maxColumnId is not set"))]
 #[case::out_of_range_property(
     Some("2147483648"),
@@ -1659,45 +1668,10 @@ async fn updated_schema_is_rejected_on_tables_with_check_constraints(
 )]
 #[case::unparsable_property(Some("-5"), Err("delta.columnMapping.maxColumnId is not set"))]
 #[tokio::test]
-async fn updated_schema_seeds_new_column_ids_from_max_column_id(
+async fn updated_schema_seeds_and_keeps_max_column_id(
     #[case] max_column_id_property: Option<&str>,
-    #[case] expected: Result<i64, &str>,
-) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let configuration: Vec<_> = max_column_id_property
-        .map(|id| ("delta.columnMapping.maxColumnId", id))
-        .into_iter()
-        .collect();
-    let table_url = write_column_mapping_table(&table_path, &[], &configuration, &[]).await?;
-    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    let updated = with_fields(appended(
-        &snapshot.schema(),
-        StructField::nullable("c", DataType::LONG),
-    ));
-    let expected_id = match expected {
-        Ok(id) => id,
-        Err(message) => {
-            assert_update_rejected(&snapshot, engine.as_ref(), updated, message);
-            return Ok(());
-        }
-    };
-    let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
-    let added = field(&committed.schema(), "c");
-    assert_eq!(added.column_mapping_id(), Some(expected_id));
-    assert_eq!(max_column_id(&committed), expected_id);
-    Ok(())
-}
-
-#[rstest]
-#[case::missing_property(None, Err("delta.columnMapping.maxColumnId is not set"))]
-#[case::unparsable_property(Some("-5"), Err("delta.columnMapping.maxColumnId is not set"))]
-// A stale property below the schema's largest id is raised although no field is added.
-#[case::stale_property(Some("1"), Ok(2))]
-#[tokio::test]
-async fn updated_schema_without_new_fields_requires_max_column_id(
-    #[case] max_column_id_property: Option<&str>,
-    #[case] expected: Result<i64, &str>,
-    #[values(true, false)] drop: bool,
+    #[case] expected_base: Result<i64, &str>,
+    #[values(MaxIdEdit::Add, MaxIdEdit::Drop, MaxIdEdit::Rename)] edit: MaxIdEdit,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let configuration: Vec<_> = max_column_id_property
@@ -1707,20 +1681,27 @@ async fn updated_schema_without_new_fields_requires_max_column_id(
     let table_url = write_column_mapping_table(&table_path, &[], &configuration, &[]).await?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let schema = snapshot.schema();
-    let updated = if drop {
-        with_fields([field(&schema, "a")])
-    } else {
-        with_fields(map_field(&schema, "b", |b| b.with_name("c")))
+    let updated = match edit {
+        MaxIdEdit::Add => with_fields(appended(
+            &schema,
+            StructField::nullable("c", DataType::LONG),
+        )),
+        MaxIdEdit::Drop => with_fields([field(&schema, "a")]),
+        MaxIdEdit::Rename => with_fields(map_field(&schema, "b", |b| b.with_name("c"))),
     };
-    let expected_id = match expected {
-        Ok(id) => id,
+    let expected_max_id = match expected_base {
+        Ok(base) => base + i64::from(edit == MaxIdEdit::Add),
         Err(message) => {
             assert_update_rejected(&snapshot, engine.as_ref(), updated, message);
             return Ok(());
         }
     };
     let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
-    assert_eq!(max_column_id(&committed), expected_id);
+    assert_eq!(max_column_id(&committed), expected_max_id);
+    if edit == MaxIdEdit::Add {
+        let added = field(&committed.schema(), "c");
+        assert_eq!(added.column_mapping_id(), Some(expected_max_id));
+    }
     Ok(())
 }
 
