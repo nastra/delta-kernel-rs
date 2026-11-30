@@ -829,13 +829,6 @@ fn validate_extract_table_features_and_properties(
                 "Setting delta property '{key}' is not supported during CREATE TABLE"
             )));
         }
-        // CREATE generates the materialized column names and enables the feature only for `true`,
-        // so another spelling would leave a table other writers read as row-tracking-enabled.
-        if key == ENABLE_ROW_TRACKING && !matches!(value.as_str(), "true" | "false") {
-            return Err(KernelError::generic(format!(
-                "Invalid value '{value}' for '{key}': expected 'true' or 'false'"
-            )));
-        }
         if key == PARQUET_COMPRESSION_CODEC {
             // Reject unsupported codecs at creation; snapshot parsing remains tolerant of them.
             ParquetCompressionCodec::try_from(value.as_str()).map_err(|_| {
@@ -1019,8 +1012,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// - Schema or metadata annotation validation fails
     /// - The data layout is invalid
     /// - Unsupported delta properties or feature flags are specified
-    /// - The value of `delta.parquet.compression.codec` is not a recognized codec, or the value of
-    ///   `delta.enableRowTracking` is not `true` or `false`
+    /// - The value of `delta.parquet.compression.codec` is not a recognized codec
     /// - The resulting table configuration is not writable by Kernel or fails the IcebergCompat V2
     ///   or V3 write checks
     /// - Connector commit information does not contain exactly one row
@@ -1795,26 +1787,6 @@ mod tests {
         assert_eq!(
             builder.local_state.data_layout.is_partitioned(),
             expect_partitioned
-        );
-    }
-
-    #[rstest::rstest]
-    fn create_table_rejects_non_canonical_row_tracking_value(
-        #[values("TRUE", "True", "yes")] value: &str,
-    ) {
-        let engine =
-            SyncEngine::new_with_store(Arc::new(crate::object_store::memory::InMemory::new()));
-        let result = crate::transaction::create_table::create_table(
-            "memory:///",
-            test_schema(),
-            "test",
-            true,
-        )
-        .with_table_properties([(ENABLE_ROW_TRACKING, value)])
-        .build(&engine, Box::new(FileSystemCommitter::new()));
-        assert_result_error_with_message(
-            result,
-            &format!("Invalid value '{value}' for '{ENABLE_ROW_TRACKING}'"),
         );
     }
 

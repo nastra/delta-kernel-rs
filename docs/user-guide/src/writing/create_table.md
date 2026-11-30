@@ -338,7 +338,6 @@ indicates a transient error.
 - Feature signals (`delta.feature.*`) are checked against an allow list
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
-- `delta.enableRowTracking` must be `true` or `false`
 
 **Table configuration:**
 - Kernel must support writing the resulting table, and it must pass the `icebergCompatV2` and
