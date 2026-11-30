@@ -20,8 +20,6 @@ pub(crate) struct SchemaDiff {
     pub(crate) removed_fields: Vec<FieldChange>,
     /// Fields that were modified between schemas
     pub(crate) updated_fields: Vec<FieldUpdate>,
-    /// Whether the diff contains breaking changes (computed once during construction)
-    breaking_changes: bool,
 }
 
 /// Represents a field change (added or removed) at any nesting level
@@ -101,8 +99,7 @@ impl SchemaDiff {
     }
 
     /// Returns true if there are no differences between the schemas
-    // This and the helpers after it are used only by the unit tests so far.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.added_fields.is_empty()
             && self.removed_fields.is_empty()
@@ -110,20 +107,20 @@ impl SchemaDiff {
     }
 
     /// Returns the total number of changes
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn change_count(&self) -> usize {
         self.added_fields.len() + self.removed_fields.len() + self.updated_fields.len()
     }
 
     /// Returns true if there are any breaking changes (removed fields, type changes, or tightened
     /// nullability)
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn has_breaking_changes(&self) -> bool {
-        self.breaking_changes
+        compute_has_breaking_changes(&self.added_fields, &self.updated_fields)
     }
 
     /// Get all changes at the top level only (fields with path length of 1)
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn top_level_changes(
         &self,
     ) -> (Vec<&FieldChange>, Vec<&FieldChange>, Vec<&FieldUpdate>) {
@@ -146,7 +143,7 @@ impl SchemaDiff {
     }
 
     /// Get all changes at nested levels only (fields with path length > 1)
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn nested_changes(
         &self,
     ) -> (Vec<&FieldChange>, Vec<&FieldChange>, Vec<&FieldUpdate>) {
@@ -282,19 +279,15 @@ fn compute_schema_diff(
         }
     }
 
-    // Compute whether there are breaking changes
-    let has_breaking_changes =
-        compute_has_breaking_changes(&added_fields, &removed_fields, &updated_fields);
-
     Ok(SchemaDiff {
         added_fields,
         removed_fields,
         updated_fields,
-        breaking_changes: has_breaking_changes,
     })
 }
 
 /// Helper function to check if a change type is breaking
+#[cfg(test)]
 fn is_breaking_change_type(change_type: &FieldChangeType) -> bool {
     matches!(
         change_type,
@@ -307,9 +300,9 @@ fn is_breaking_change_type(change_type: &FieldChangeType) -> bool {
 }
 
 /// Computes whether the diff contains breaking changes
+#[cfg(test)]
 fn compute_has_breaking_changes(
     added_fields: &[FieldChange],
-    _removed_fields: &[FieldChange],
     updated_fields: &[FieldUpdate],
 ) -> bool {
     // Removed fields are safe - existing data files remain valid, queries referencing
@@ -1071,7 +1064,6 @@ mod tests {
                 path: column_name!("user.address.city"), // Deeply nested (depth 3)
             }],
             updated_fields: vec![],
-            breaking_changes: false,
         };
 
         // Test top_level_changes - should only return depth 1 fields
