@@ -73,11 +73,11 @@ pub(super) fn prepare_update_table_metadata(
             .enabled_iceberg_compat_features()
             .next()
             .is_some();
-    if assigns_nested_ids {
-        if let Some(with_nested_ids) = assign_missing_nested_ids(&schema, &mut max_id)? {
-            schema = with_nested_ids;
-            schema_changed = true;
-        }
+    if assigns_nested_ids
+        && let Some(with_nested_ids) = assign_missing_nested_ids(&schema, &mut max_id)?
+    {
+        schema = with_nested_ids;
+        schema_changed = true;
     }
     // Also repairs a missing or stale `maxColumnId` on an IcebergCompat table.
     if (enables_column_mapping || assigns_nested_ids) && configured_max_id != Some(max_id) {
