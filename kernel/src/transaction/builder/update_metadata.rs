@@ -93,8 +93,11 @@ pub(super) fn prepare_update_table_metadata(
     }
     add_schema_required_features(&schema, &mut reader_features, &mut writer_features);
     ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
-    reader_features.retain(|feature| !is_already_supported(read_config, feature));
-    writer_features.retain(|feature| !is_already_supported(read_config, feature));
+    // Either form of a preview/stable feature satisfies a derived feature: adding the stable form
+    // next to a supported preview could break clients that only understand the preview, and adding
+    // the preview next to a supported stable form would upgrade the protocol on every update.
+    reader_features.retain(|feature| !read_config.is_feature_supported_in_any_form(feature));
+    writer_features.retain(|feature| !read_config.is_feature_supported_in_any_form(feature));
     let should_emit_protocol = !writer_features.is_empty();
     let metadata = requested.with_configuration(configuration);
     let table_config = if should_emit_protocol {
@@ -126,18 +129,6 @@ fn is_iceberg_compat_enabled(configuration: &HashMap<String, String>) -> bool {
     [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3]
         .iter()
         .any(|key| is_property_true(configuration, key))
-}
-
-/// Returns `true` if `table_config` supports `feature` or the other form of a feature that has
-/// both a preview and a stable form. Either form satisfies a derived feature: adding the stable
-/// form next to a supported preview could break clients that only understand the preview, and
-/// adding the preview next to a supported stable form would upgrade the protocol on every update,
-/// including property-only ones.
-fn is_already_supported(table_config: &TableConfiguration, feature: &TableFeature) -> bool {
-    table_config.is_feature_supported(feature)
-        || feature
-            .alternate_form()
-            .is_some_and(|other| table_config.is_feature_supported(&other))
 }
 
 /// Rejects configuration transitions that Kernel does not support on existing tables.
