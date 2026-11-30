@@ -23,6 +23,8 @@ use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelError, SnapshotRef};
 use rstest::rstest;
 use serde_json::json;
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
     add_commit, assert_result_error_with_message, read_scan, test_table_setup, test_table_setup_mt,
     write_batch_to_table,
@@ -78,6 +80,26 @@ fn create(
         .build(engine, Box::new(FileSystemCommitter::new()))?
         .commit(engine)?
         .unwrap_post_commit_snapshot())
+}
+
+/// Creates a column-mapping (`name` mode) table with `schema` in a fresh temporary directory.
+fn column_mapping_table(
+    schema: SchemaRef,
+) -> delta_kernel::Result<(
+    tempfile::TempDir,
+    String,
+    Arc<DefaultEngine<TokioBackgroundExecutor>>,
+    SnapshotRef,
+)> {
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create(
+        &table_path,
+        engine.as_ref(),
+        schema,
+        &[("delta.columnMapping.mode", "name")],
+        None,
+    )?;
+    Ok((temp_dir, table_path, engine, snapshot))
 }
 
 fn update_schema(
@@ -222,14 +244,7 @@ async fn updated_schema_renames_drops_reorders_and_adds_columns_preserving_data(
 
 #[tokio::test]
 async fn updated_schema_changes_nested_fields_preserving_identity() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        nested_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, table_path, engine, snapshot) = column_mapping_table(nested_schema())?;
     let batch = batch_from_json(
         &snapshot,
         r#"{"id": 1, "address": {"city": "Oslo", "zip": "0150"}, "tags": [{"label": "x", "weight": 3}], "part": "p"}"#,
@@ -321,14 +336,7 @@ fn batch_from_json(snapshot: &Snapshot, rows: &str) -> RecordBatch {
 
 #[tokio::test]
 async fn updated_schema_drop_keeps_max_column_id() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema())?;
     let old_schema = snapshot.schema();
     let updated = with_fields([field(&old_schema, "id"), field(&old_schema, "name")]);
     let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
@@ -352,14 +360,7 @@ async fn updated_schema_drop_keeps_max_column_id() -> delta_kernel::Result<()> {
 
 #[tokio::test]
 async fn updated_schema_rejects_reusing_a_dropped_column_mapping_id() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema())?;
     let old_schema = snapshot.schema();
     let zip_id = field(&old_schema, "zip").column_mapping_id().unwrap();
     let dropped = update_schema(
@@ -538,14 +539,7 @@ async fn updated_schema_rejects_unsupported_changes(
     #[case] edit: SchemaEdit,
     #[case] expected: &str,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema())?;
     let updated = with_fields(edit(&snapshot.schema()));
     assert_update_rejected(&snapshot, engine.as_ref(), updated, expected);
     Ok(())
@@ -554,14 +548,7 @@ async fn updated_schema_rejects_unsupported_changes(
 #[tokio::test]
 async fn updated_schema_rejects_moving_a_nested_field_to_another_struct() -> delta_kernel::Result<()>
 {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        nested_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(nested_schema())?;
     // Move `address.zip` into the struct elements of `tags`.
     let old_schema = snapshot.schema();
     let mut address = field(&old_schema, "address");
@@ -691,14 +678,7 @@ async fn updated_schema_rejects_change_data_feed_reserved_names() -> delta_kerne
 async fn updated_schema_adds_variant_and_file_columns(
     #[values(DataType::unshredded_variant(), DataType::file_type())] data_type: DataType,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, table_path, engine, snapshot) = column_mapping_table(flat_schema())?;
     // The non-nullable fields inside variant and file values are not table columns.
     let added = StructField::nullable("added", data_type.clone());
     update_schema(
@@ -714,14 +694,7 @@ async fn updated_schema_adds_variant_and_file_columns(
 
 #[tokio::test]
 async fn updated_schema_changes_only_a_comment() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, table_path, engine, snapshot) = column_mapping_table(flat_schema())?;
     let schema = snapshot.schema();
     let commented = field(&schema, "name").add_metadata([("comment", "the customer name")]);
     let updated = with_fields([field(&schema, "id"), commented, field(&schema, "zip")]);
@@ -794,14 +767,7 @@ async fn updated_schema_renames_and_reorders_fields_in_a_map_value_struct()
 #[tokio::test]
 async fn updated_schema_cannot_be_combined_with_incremental_schema_changes()
 -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema())?;
     let result = snapshot
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -815,14 +781,7 @@ async fn updated_schema_cannot_be_combined_with_incremental_schema_changes()
 
 #[tokio::test]
 async fn updated_schema_last_call_wins() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema())?;
     let old_schema = snapshot.schema();
     let dropped = with_fields([field(&old_schema, "id"), field(&old_schema, "name")]);
     let renamed = with_fields([
@@ -849,14 +808,7 @@ async fn updated_schema_last_call_wins() -> delta_kernel::Result<()> {
 
 #[tokio::test]
 async fn updated_schema_derives_required_table_features() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, table_path, engine, snapshot) = column_mapping_table(flat_schema())?;
     assert!(
         !snapshot
             .table_configuration()
@@ -879,14 +831,7 @@ async fn updated_schema_derives_required_table_features() -> delta_kernel::Resul
 #[tokio::test]
 async fn updated_schema_renames_a_field_to_the_name_of_a_dropped_field() -> delta_kernel::Result<()>
 {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        nested_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(nested_schema())?;
     let old_schema = snapshot.schema();
     // Drop `id` and rename the struct `address` to `id`.
     let updated = with_fields([
@@ -1217,14 +1162,7 @@ async fn updated_schema_checks_stats_columns_of_the_final_configuration(
 #[tokio::test]
 async fn updated_schema_keeps_kernel_maintained_ids_of_retained_fields() -> delta_kernel::Result<()>
 {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        flat_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(flat_schema())?;
     let schema = snapshot.schema();
     let name = field(&schema, "name");
     assert!(
@@ -1252,14 +1190,7 @@ async fn updated_schema_keeps_kernel_maintained_ids_of_retained_fields() -> delt
 
 #[tokio::test]
 async fn property_update_without_updated_schema_keeps_the_schema() -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        nested_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) = column_mapping_table(nested_schema())?;
     let committed = snapshot
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
@@ -1479,14 +1410,8 @@ fn with_container_fields(
 async fn updated_schema_adds_and_drops_fields_inside_retained_containers(
     #[values("array_element", "map_value", "map_key")] container: &str,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        struct_container_schema(),
-        &[("delta.columnMapping.mode", "name")],
-        None,
-    )?;
+    let (_temp_dir, _, engine, snapshot) =
+        column_mapping_table(struct_container_schema())?;
     // JSON map keys are strings, so `sk` is written as null.
     let batch = batch_from_json(
         &snapshot,
