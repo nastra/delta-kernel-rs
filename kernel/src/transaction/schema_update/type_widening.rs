@@ -1,8 +1,5 @@
 //! Type widening for complete schema updates: validates type changes of retained fields and
 //! records them in the `delta.typeChanges` history of each field.
-//!
-//! Mirrors Delta Kernel Java's `TypeWideningChecker.isWideningSupported` and the type-change
-//! bookkeeping in `SchemaUtils.computeSchemaChangesById`.
 
 use serde_json::Value;
 

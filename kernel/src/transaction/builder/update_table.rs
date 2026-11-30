@@ -334,14 +334,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// [Schema changes](UpdateTableTransactionBuilder#schema-changes).
     /// The schema can be combined with property changes in the same transaction.
     ///
-    /// When `delta.enableTypeWidening` is `true`, the type of a field, array element, or map key
-    /// or value may also change to a wider type the Delta protocol supports, such as `integer` to
-    /// `long`. Kernel appends each change to the field's `delta.typeChanges` metadata, keeping the
-    /// existing history when the supplied field omits it. Tables that support `icebergCompatV1`
-    /// or `icebergCompatV2`, or enable `icebergCompatV3`, allow only the widenings Iceberg V2
-    /// supports. A partition column cannot widen from `date` to `timestamp_ntz`, change its
-    /// decimal scale, or widen from an integer to a decimal with a non-zero scale, because Kernel
-    /// cannot parse its existing partition values as the new type.
+    /// When the table supports the `typeWidening` feature and `delta.enableTypeWidening` is
+    /// `true`, the type of a field, array element, or map key or value may also change to a wider
+    /// type the Delta protocol supports, such as `integer` to `long`. Kernel appends each change to
+    /// the field's `delta.typeChanges` metadata, keeping the existing history when the supplied
+    /// field omits it. Tables that support `icebergCompatV1` or `icebergCompatV2` without enabling
+    /// it allow only the widenings Iceberg V2 supports. A partition column can only take integer
+    /// and floating-point widenings, decimal precision increases, and integer to decimal widenings
+    /// with scale 0, because Kernel parses its existing partition values as the new type.
     ///
     /// Kernel cannot enable type widening on an existing table:
     /// [`with_table_properties_added`](Self::with_table_properties_added) rejects

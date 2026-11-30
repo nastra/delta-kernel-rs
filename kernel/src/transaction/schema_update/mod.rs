@@ -40,11 +40,6 @@ mod type_widening;
 ///
 /// The result is not validated against the table protocol; callers derive any required protocol
 /// features and validate the final table configuration.
-///
-/// Whether type widening is enabled, and whether only Iceberg V2 widenings are allowed, is read
-/// from `table_config`. Property updates cannot change the keys involved on an existing table, so
-/// this is also the final configuration, which Java's `validateUpdatedSchemaAndGetUpdatedSchema`
-/// reads.
 pub(crate) fn evolve_metadata_to_schema(
     table_config: &TableConfiguration,
     schema: &StructType,
@@ -96,6 +91,8 @@ pub(crate) fn evolve_metadata_to_schema(
         schema,
         &current_fields,
         &mut max_column_id,
+        // Property updates cannot change the type widening or IcebergCompat keys on an existing
+        // table, so the read configuration is also the final one.
         allowed_type_widening(table_config),
         &[],
     )?;
