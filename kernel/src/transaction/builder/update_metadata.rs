@@ -550,6 +550,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn enabling_name_mode_on_file_column_reserves_subfield_ids() {
+        let schema = Arc::new(StructType::new_unchecked([
+            StructField::nullable("id", DataType::LONG),
+            StructField::nullable("f", DataType::file_type()),
+        ]));
+        let read_config = create_test_table(schema, &[]);
+        let requested = metadata_with_changes(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
+
+        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+
+        let schema = prepared.table_config.logical_schema();
+        let file = schema.field("f").unwrap();
+        assert_eq!(
+            file.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
+            Some(&MetadataValue::String("f".to_string()))
+        );
+        let DataType::File(subfields) = file.data_type() else {
+            panic!("expected a file column");
+        };
+        assert!(subfields.fields().all(|field| field.metadata().is_empty()));
+        // `id` and `f` take ids 1 and 2; `f` reserves the next six for its sub-fields.
+        assert_eq!(
+            prepared
+                .table_config
+                .table_properties()
+                .column_mapping_max_column_id,
+            Some(8)
+        );
+    }
+
     #[rstest]
     fn enabling_name_mode_replaces_leftover_annotations_and_continues_max_id(
         #[values(None, Some(10))] configured_max_id: Option<i64>,
