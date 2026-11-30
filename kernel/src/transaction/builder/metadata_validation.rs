@@ -50,12 +50,13 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
     let Some(value) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
         return Ok(());
     };
-    // Trailing empty segments are dropped, as Java's `String.split` does, so `iceberg,` is valid.
-    let mut segments: Vec<&str> = value.split(',').collect();
-    while segments.last() == Some(&"") {
-        segments.pop();
-    }
-    let formats: Vec<&str> = segments.into_iter().map(str::trim).collect();
+    // Trailing empty segments are dropped, so `iceberg,` is valid.
+    let listed = value.trim_end_matches(',');
+    let formats: Vec<&str> = if listed.is_empty() {
+        Vec::new()
+    } else {
+        listed.split(',').map(str::trim).collect()
+    };
     if formats
         .iter()
         .any(|format| !UNIVERSAL_FORMATS.contains(format))
@@ -95,7 +96,6 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
     let configuration = table_config.metadata().configuration();
     let row_tracking_enabled = is_property_true(configuration, ENABLE_ROW_TRACKING);
     let schema = table_config.logical_schema();
-    let column_mapping_mode = table_config.column_mapping_mode();
     for key in [
         MATERIALIZED_ROW_ID_COLUMN_NAME,
         MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
@@ -108,17 +108,16 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
             }
             continue;
         };
-        // Other writers resolve a physical-name annotation whenever it is present, including one
-        // left over on a table with column mapping disabled.
+        // A field's physical name is its annotation when present, which column mapping requires,
+        // and its name otherwise. Other writers resolve an annotation left over on a table with
+        // column mapping disabled too, so the annotation is checked in every mode.
         let conflicts = |field: &StructField| {
             let annotated =
                 match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
                     Some(MetadataValue::String(physical_name)) => Some(physical_name),
                     _ => None,
                 };
-            field.name() == name
-                || field.physical_name(column_mapping_mode) == name
-                || annotated == Some(name)
+            field.name() == name || annotated == Some(name)
         };
         if schema.fields().any(conflicts) {
             return Err(KernelError::generic(format!(
