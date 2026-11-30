@@ -793,20 +793,27 @@ async fn updated_schema_rejects_reserved_column_names(
 
 #[rstest]
 #[tokio::test]
-async fn updated_schema_adds_variant_and_file_columns(
+async fn updated_schema_adds_and_keeps_variant_and_file_columns(
     #[values(DataType::unshredded_variant(), DataType::file_type())] data_type: DataType,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine, snapshot) = column_mapping_table(flat_schema(), &[])?;
     // The non-nullable fields inside variant and file values are not table columns.
     let added = StructField::nullable("added", data_type.clone());
-    update_schema(
+    let with_added = update_schema(
         &snapshot,
         engine.as_ref(),
         with_fields(appended(&snapshot.schema(), added)),
     )?;
+    let schema = with_added.schema();
+
+    // Keeping the column leaves its sub-fields without column-mapping ids.
+    let renamed = with_fields(map_field(&schema, "name", |f| f.with_name("full_name")));
+    update_schema(&with_added, engine.as_ref(), renamed)?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(field(&reloaded.schema(), "added"), field(&schema, "added"));
     assert_eq!(field(&reloaded.schema(), "added").data_type(), &data_type);
+    assert_eq!(max_column_id(&reloaded), max_column_id(&with_added));
     Ok(())
 }
 
