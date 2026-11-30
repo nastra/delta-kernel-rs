@@ -648,6 +648,7 @@ mod tests {
     #[case::enable_iceberg_compat_v3(&[], &[(ENABLE_ICEBERG_COMPAT_V3, Some("true"))], false, "Cannot enable delta.enableIcebergCompatV3 on an existing table")]
     #[case::disable_iceberg_compat_v3(&[(ENABLE_ICEBERG_COMPAT_V3, "true")], &[(ENABLE_ICEBERG_COMPAT_V3, Some("false"))], false, "Disabling delta.enableIcebergCompatV3 on an existing table is not allowed")]
     #[case::row_tracking_name_missing(&[(ENABLE_ROW_TRACKING, "true")], &[(MATERIALIZED_ROW_ID_COLUMN_NAME, None)], false, "Row tracking is enabled but the materialized column name")]
+    #[case::row_tracking_name_missing_other_case(&[(ENABLE_ROW_TRACKING, "true")], &[(ENABLE_ROW_TRACKING, Some("TRUE")), (MATERIALIZED_ROW_ID_COLUMN_NAME, None)], false, "Row tracking is enabled but the materialized column name")]
     #[case::uniform_without_iceberg_compat(&[], &[(UNIVERSAL_FORMAT_ENABLED_FORMATS, Some("iceberg"))], false, "must be set to \"true\" to enable iceberg uniform format")]
     fn unsupported_update_is_rejected(
         #[case] create_properties: &[(&str, &str)],
@@ -715,8 +716,10 @@ mod tests {
         )
     }
 
-    #[test]
-    fn iceberg_compat_update_assigns_missing_nested_ids_and_keeps_existing_ones() {
+    #[rstest]
+    fn iceberg_compat_update_assigns_missing_nested_ids_and_keeps_existing_ones(
+        #[values("true", "TRUE")] compat_value: &str,
+    ) {
         let created = iceberg_compat_v2_table();
         let expected_arr = nested_ids(&created, "arr");
         assert!(expected_arr.is_some());
@@ -748,7 +751,13 @@ mod tests {
             .column_mapping_max_column_id
             .unwrap();
 
-        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let requested = with_configuration(
+            &read_config,
+            &[
+                ("app.key", Some("value")),
+                (ENABLE_ICEBERG_COMPAT_V2, Some(compat_value)),
+            ],
+        );
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
 
         let config = &prepared.table_config;

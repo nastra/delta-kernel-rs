@@ -157,6 +157,12 @@ mod tests {
         Some("'delta.enableIcebergCompatV2' and 'delta.enableIcebergCompatV3' cannot be enabled at \
               the same time")
     )]
+    #[case::uppercase_compat_value("iceberg", &[(ENABLE_ICEBERG_COMPAT_V2, "TRUE")], None)]
+    #[case::uppercase_both_compat_versions(
+        "iceberg",
+        &[(ENABLE_ICEBERG_COMPAT_V2, "TRUE"), (ENABLE_ICEBERG_COMPAT_V3, "True")],
+        Some("cannot be enabled at the same time")
+    )]
     #[case::both_compat_versions_without_iceberg(
         "hudi",
         &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (ENABLE_ICEBERG_COMPAT_V3, "true")],
