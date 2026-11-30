@@ -830,6 +830,43 @@ async fn add_column_upgrades_protocol_for_type_feature(
     Ok(())
 }
 
+/// The post-commit snapshot, a checkpoint written from it, and a reload must all carry the upgraded
+/// protocol, while time travel to the version before the upgrade must not.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_travel(
+    #[values(false, true)] checkpoint: bool,
+) -> delta_kernel::Result<()> {
+    let feature = TableFeature::TimestampWithoutTimezone;
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    let post_commit = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("added", DataType::TIMESTAMP_NTZ))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    assert!(post_commit.table_configuration().is_feature_supported(&feature));
+    let post_commit = if checkpoint {
+        post_commit.checkpoint(engine.as_ref(), None)?.1
+    } else {
+        post_commit
+    };
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        post_commit.table_configuration().protocol()
+    );
+    let original = Snapshot::builder_for(&table_path)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    assert!(!original.table_configuration().is_feature_supported(&feature));
+    Ok(())
+}
+
 /// Back-to-back alters with a checkpoint in between, then a write against the evolved schema.
 /// Exercises: create (v0) → alter add A (v1) → checkpoint at v1 → alter add B (v2) → write
 /// row with values in both new columns (v3) → reload. The reload must rebuild the snapshot
