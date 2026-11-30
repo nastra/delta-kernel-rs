@@ -436,7 +436,7 @@ async fn clustering_a_partitioned_table_is_rejected(
         .update_table(operation, "test-engine", data_change)
         .with_clustering_columns(requested)
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    assert_result_error_with_message(result, "Cannot enable clustering on a partitioned table");
+    assert_result_error_with_message(result, "cannot be set on a partitioned table");
 
     let snapshot = reload(&table_path, engine.as_ref())?;
     assert_eq!(snapshot.version(), 0);

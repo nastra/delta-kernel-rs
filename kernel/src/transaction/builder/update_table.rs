@@ -49,9 +49,9 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// [`UpdateTableOperation::Write`], and configure the schema changes on the same builder. The same
 /// builder also accepts table-property updates alongside a write.
 ///
-/// In both workflows, configure schema operations and property updates before `build()`, which
-/// validates and applies them. For schema evolution, stage data-file changes on the returned
-/// [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
+/// In both workflows, configure schema operations, property updates, and clustering changes before
+/// `build()`, which validates and applies them. For schema evolution, stage data-file changes on
+/// the returned [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
 ///
 /// When the evolved schema needs a table feature that the protocol lacks, such as `timestampNtz`
 /// for a `TIMESTAMP_NTZ` column, `build()` adds the feature and the transaction also commits a
@@ -292,14 +292,16 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// call, the transaction keeps the current clustering columns. Repeated calls replace earlier
     /// ones.
     ///
-    /// Changing clustering columns affects only how future writes cluster data; it does not
-    /// rewrite existing files. It never adds or drops schema fields: every column must already
-    /// exist in the resulting schema.
+    /// Only future writes are clustered by the new columns; existing files are left as is. Every
+    /// column must already exist in the resulting schema.
     ///
     /// [`build`](Self::build) rejects partitioned tables, blind appends, columns that do not
     /// resolve, duplicate columns, and columns whose type does not support min/max statistics.
-    pub fn with_clustering_columns(mut self, columns: Vec<ColumnName>) -> Self {
-        self.local_state.clustering_columns = Some(columns);
+    pub fn with_clustering_columns(
+        mut self,
+        columns: impl IntoIterator<Item = ColumnName>,
+    ) -> Self {
+        self.local_state.clustering_columns = Some(columns.into_iter().collect());
         self
     }
 
@@ -329,8 +331,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - `engine`: Provides table-state reads needed during validation.
     /// - `committer`: Executes the eventual atomic commit.
     ///
-    /// For clustered tables, building performs log replay to load clustering columns from domain
-    /// metadata and may therefore incur additional I/O.
+    /// For clustered tables without a `with_clustering_columns` request, building performs log
+    /// replay to load the current clustering columns and may therefore incur additional I/O.
     ///
     /// # Errors
     ///
@@ -397,11 +399,21 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append cannot include clustering changes",
             ));
         }
-        if let Some(columns) = &self.local_state.clustering_columns {
-            validate_clustering_not_partitioned(
-                self.local_state.snapshot.table_configuration(),
-                columns,
-            )?;
+        // Java rejects any clustering request on a partitioned table, including an empty list.
+        if self.local_state.clustering_columns.is_some() {
+            let partition_columns = self
+                .local_state
+                .snapshot
+                .table_configuration()
+                .metadata()
+                .partition_columns();
+            if !partition_columns.is_empty() {
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "clustering columns cannot be set on a partitioned table (partition columns: \
+                     [{}])",
+                    partition_columns.join(", ")
+                )));
+            }
         }
         validate_properties_removed_keys(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
@@ -593,26 +605,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
             commit_timestamp,
         )
     })
-}
-
-/// Rejects clustering requests, including an empty list, on a partitioned table, as Java's
-/// `UpdateTableTransactionBuilderImpl.withClusteringColumns` does.
-fn validate_clustering_not_partitioned(
-    table_config: &TableConfiguration,
-    clustering_columns: &[ColumnName],
-) -> KernelResult<()> {
-    let partition_columns = table_config.metadata().partition_columns();
-    if partition_columns.is_empty() {
-        return Ok(());
-    }
-    let clustering_columns: Vec<_> = clustering_columns.iter().map(ToString::to_string).collect();
-    Err(KernelError::generic(format!(
-        "Cannot enable clustering on a partitioned table '{}'. Existing partition columns: [{}], \
-         clustering columns: [{}]",
-        table_config.table_root(),
-        partition_columns.join(", "),
-        clustering_columns.join(", ")
-    )))
 }
 
 /// Applies `changes` to the schema of `table_config` and returns the evolved metadata. The result
