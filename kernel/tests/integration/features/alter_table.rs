@@ -2585,21 +2585,21 @@ async fn property_only_alter_on_iceberg_compat_v2_table_assigns_missing_nested_i
     Ok(())
 }
 
+/// A property-only ALTER on a Kernel-created IcebergCompat table passes the final-configuration
+/// checks and keeps the protocol, the schema and its nested ids, and `maxColumnId`.
+#[rstest]
 #[tokio::test]
-async fn property_only_alter_on_iceberg_compat_v2_table_keeps_protocol_and_nested_ids()
--> delta_kernel::Result<()> {
+async fn property_only_alter_on_iceberg_compat_table_keeps_protocol_and_nested_ids(
+    #[values("delta.enableIcebergCompatV2", "delta.enableIcebergCompatV3")] compat: &str,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = Arc::new(StructType::try_new([
         StructField::nullable("id", DataType::INTEGER),
         StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
         StructField::nullable("m", MapType::new(DataType::STRING, DataType::INTEGER, true)),
     ])?);
-    let snapshot = create_table_and_load_snapshot(
-        &table_path,
-        schema,
-        engine.as_ref(),
-        &[("delta.enableIcebergCompatV2", "true")],
-    )?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[(compat, "true")])?;
 
     let post_commit = snapshot
         .clone()
@@ -2610,6 +2610,13 @@ async fn property_only_alter_on_iceberg_compat_v2_table_keeps_protocol_and_neste
         .unwrap_post_commit_snapshot();
 
     assert!(read_actions_from_commit(post_commit.table_root(), 1, "protocol")?.is_empty());
+    assert_eq!(
+        post_commit
+            .table_properties()
+            .checkpoint_interval
+            .map(|i| i.get()),
+        Some(5)
+    );
     assert_eq!(
         post_commit.table_configuration().protocol(),
         snapshot.table_configuration().protocol()
