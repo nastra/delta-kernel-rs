@@ -851,12 +851,34 @@ async fn add_column_upgrades_protocol_for_type_feature(
     Ok(())
 }
 
-/// The post-commit snapshot, a checkpoint written from it, and a reload must all carry the upgraded
-/// protocol, while time travel to the version before the upgrade must not.
+/// What a test writes after an ALTER TABLE commit, before it reloads the table.
+#[derive(Clone, Copy, Debug)]
+enum PostCommit {
+    Commit,
+    Checkpoint,
+    Checksum,
+}
+
+impl PostCommit {
+    fn apply(
+        self,
+        snapshot: Arc<Snapshot>,
+        engine: &dyn delta_kernel::Engine,
+    ) -> delta_kernel::Result<Arc<Snapshot>> {
+        Ok(match self {
+            PostCommit::Commit => snapshot,
+            PostCommit::Checkpoint => snapshot.checkpoint(engine, None)?.1,
+            PostCommit::Checksum => snapshot.write_checksum(engine)?.1,
+        })
+    }
+}
+
+/// The post-commit snapshot, a checkpoint or checksum written from it, and a reload must all carry
+/// the upgraded protocol, while time travel to the version before the upgrade must not.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_travel(
-    #[values(false, true)] checkpoint: bool,
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
 ) -> delta_kernel::Result<()> {
     let feature = TableFeature::TimestampWithoutTimezone;
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -874,11 +896,7 @@ async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_trav
             .table_configuration()
             .is_feature_supported(&feature)
     );
-    let post_commit = if checkpoint {
-        post_commit.checkpoint(engine.as_ref(), None)?.1
-    } else {
-        post_commit
-    };
+    let post_commit = then.apply(post_commit, engine.as_ref())?;
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     assert_eq!(
@@ -2412,6 +2430,14 @@ async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<(
     r#"{"delta.rowTracking.materializedRowIdColumnName":"id"}"#,
     Some("is reserved for internal use")
 )]
+#[case::row_tracking_without_commit_version_name(
+    r#"{"delta.enableRowTracking":"true","delta.rowTracking.materializedRowIdColumnName":"_row_id"}"#,
+    Some("materialized column name `delta.rowTracking.materializedRowCommitVersionColumnName` is missing")
+)]
+#[case::commit_version_name_conflicting_with_column(
+    r#"{"delta.rowTracking.materializedRowCommitVersionColumnName":"name"}"#,
+    Some("Cannot use column name 'name' because it is reserved for internal use")
+)]
 #[tokio::test]
 async fn property_only_alter_validates_row_tracking_configuration(
     #[case] configuration: &str,
@@ -2444,6 +2470,69 @@ async fn property_only_alter_validates_row_tracking_configuration(
             result?.commit(&engine)?.unwrap_committed();
         }
     }
+    Ok(())
+}
+
+/// A property-only ALTER on an IcebergCompatV2 table whose array column has no nested ids assigns
+/// them and raises `delta.columnMapping.maxColumnId`, and both survive a checkpoint or checksum.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn property_only_alter_on_iceberg_compat_v2_table_assigns_missing_nested_ids(
+    #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let cm_field = |name: &str, id: i64, data_type: DataType| {
+        StructField::nullable(name, data_type).with_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(format!("col-{id}")),
+            ),
+        ])
+    };
+    let schema = StructType::try_new([
+        cm_field("id", 1, DataType::INTEGER),
+        cm_field("arr", 2, ArrayType::new(DataType::INTEGER, true).into()),
+    ])?;
+    write_raw_v0(
+        &LocalFileSystem::new(),
+        &Url::from_directory_path(&table_path).unwrap(),
+        r#"{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["columnMapping"],"writerFeatures":["columnMapping","icebergCompatV2"]}"#,
+        &schema,
+        r#"{"delta.columnMapping.mode":"name","delta.columnMapping.maxColumnId":"2","delta.enableIcebergCompatV2":"true"}"#,
+    )
+    .await;
+    let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    let post_commit = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    then.apply(post_commit, engine.as_ref())?;
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        snapshot.table_configuration().protocol()
+    );
+    assert_eq!(
+        reloaded
+            .schema()
+            .field("arr")
+            .unwrap()
+            .get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds),
+        Some(&MetadataValue::Other(json!({ "col-2.element": 3 })))
+    );
+    assert_eq!(
+        reloaded.table_properties().column_mapping_max_column_id,
+        Some(3)
+    );
     Ok(())
 }
 
