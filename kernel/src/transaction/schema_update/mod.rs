@@ -124,7 +124,8 @@ pub(crate) fn evolve_metadata_to_schema(
 /// Type widening requires the `typeWidening` or `typeWidening-preview` feature to be supported
 /// and `delta.enableTypeWidening` to be `true`. The Iceberg V2 subset applies while
 /// `icebergCompatV1` or `icebergCompatV2` is supported, as the protocol's type widening writer
-/// requirements state, or while `icebergCompatV3` is enabled, as its RFC states.
+/// requirements state, or while `icebergCompatV3` is enabled, as its RFC states. `build()` rejects
+/// schema updates on tables that enable `icebergCompatV2` or `icebergCompatV3` before this runs.
 fn allowed_type_widening(table_config: &TableConfiguration) -> AllowedTypeWidening {
     let enabled = [
         TableFeature::TypeWidening,
@@ -445,6 +446,7 @@ fn is_protocol_metadata_key(key: &str) -> bool {
 
 /// Rejects dropping or renaming a partition column, including a rename that only changes case, and
 /// a type change whose existing partition values Kernel cannot read.
+///
 /// Partition columns are recorded by logical name in the metadata, and Kernel resolves them by
 /// exact name, so a rename would orphan the partition values of existing files.
 fn validate_partition_columns_unchanged(

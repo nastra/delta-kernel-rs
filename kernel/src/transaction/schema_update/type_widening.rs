@@ -80,7 +80,8 @@ pub(super) fn record_type_changes(
         AllowedTypeWidening::Disabled => {
             return Err(KernelError::schema(format!(
                 "Cannot change the type of existing field '{path}' from {} to {}: type widening \
-                 is not enabled on the table",
+                 is not enabled on the table; it requires the typeWidening table feature and \
+                 delta.enableTypeWidening=true",
                 first.from_type, first.to_type
             )));
         }

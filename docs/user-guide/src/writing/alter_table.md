@@ -210,8 +210,8 @@ let result = snapshot
 ```
 
 Renamed and reordered columns keep their physical names, so existing data files still read
-correctly. When the table supports the `typeWidening` feature and sets `delta.enableTypeWidening`
-to `true`, you can also widen a column's type, for example from `INTEGER` to `LONG`. Kernel records
+correctly. When the table supports the `typeWidening` (or `typeWidening-preview`) feature and sets
+`delta.enableTypeWidening` to `true`, you can also widen a column's type, for example from `INTEGER` to `LONG`. Kernel records
 the change in the column's `delta.typeChanges` metadata, and readers convert values in existing
 files to the wider type.
 

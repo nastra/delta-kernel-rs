@@ -2206,7 +2206,8 @@ impl PrimitiveType {
     /// `delta.typeChanges`; [`can_widen_to`](Self::can_widen_to) is the read-side check.
     pub(crate) fn is_protocol_type_widening(&self, target: &Self) -> bool {
         use PrimitiveType::*;
-        // `Decimal(p, s)` is reachable when `p - s` integer digits and `s` fractional digits fit.
+        // A target decimal holds the source when it has at least as many integer digits
+        // (precision - scale) and at least the same scale.
         let fits_decimal = |integer_digits: u8, scale: u8, to: &DecimalType| {
             to.scale() >= scale && to.precision() - to.scale() >= integer_digits
         };
