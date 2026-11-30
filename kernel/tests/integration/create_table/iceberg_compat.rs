@@ -227,30 +227,49 @@ fn v2_create_table_allows_supported_inactive_deletion_vectors() -> KernelResult<
     Ok(())
 }
 
-#[test]
-fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
+/// CREATE runs the IcebergCompat write checks: a recorded type change Iceberg cannot express is
+/// rejected, and one it can express is accepted.
+#[rstest]
+#[case::v2_rejects("delta.enableIcebergCompatV2", "double", Some("icebergCompatV2"))]
+#[case::v3_rejects("delta.enableIcebergCompatV3", "double", Some("icebergCompatV3"))]
+#[case::v2_accepts_long("delta.enableIcebergCompatV2", "long", None)]
+#[case::v3_accepts_long("delta.enableIcebergCompatV3", "long", None)]
+fn create_table_validates_iceberg_compat_type_changes(
+    #[case] compat_key: &str,
+    #[case] to_type: &str,
+    #[case] rejecting_feature: Option<&str>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let widened = StructField::nullable("value", DataType::DOUBLE).add_metadata([(
+    let data_type = if to_type == "long" {
+        DataType::LONG
+    } else {
+        DataType::DOUBLE
+    };
+    let widened = StructField::nullable("value", data_type).add_metadata([(
         ColumnMetadataKey::TypeChanges.as_ref(),
         MetadataValue::Other(json!([{
             "fromType": "integer",
-            "toType": "double",
+            "toType": to_type,
             "tableVersion": 0,
         }])),
     )]);
     let schema = schema_ref! { (widened) };
 
     let result = create_table(&table_path, schema, "Test/1.0", true)
-        .with_table_properties([
-            ("delta.enableIcebergCompatV2", "true"),
-            ("delta.enableTypeWidening", "true"),
-        ])
+        .with_table_properties([(compat_key, "true"), ("delta.enableTypeWidening", "true")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
-    let err = result.expect_err("V2 CREATE should reject the type change");
-    assert!(
-        err.to_string()
-            .contains("icebergCompatV2 does not support type change"),
-        "unexpected error: {err}",
-    );
+    match rejecting_feature {
+        Some(feature) => {
+            let err = result.expect_err("CREATE should reject the type change");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{feature} does not support type change")),
+                "unexpected error: {err}",
+            );
+        }
+        None => {
+            result.unwrap().commit(engine.as_ref()).unwrap();
+        }
+    }
     Ok(())
 }
