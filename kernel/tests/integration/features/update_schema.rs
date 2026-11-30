@@ -9,7 +9,6 @@ use delta_kernel::arrow::json::ReaderBuilder;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
-#[cfg(feature = "check-constraints-in-dev")]
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
@@ -22,14 +21,10 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelError, SnapshotRef};
 use rstest::rstest;
-#[cfg(feature = "check-constraints-in-dev")]
 use serde_json::json;
-#[cfg(feature = "check-constraints-in-dev")]
-use test_utils::add_commit;
 use test_utils::{
-    assert_result_error_with_message, read_scan, test_table_setup, write_batch_to_table,
+    add_commit, assert_result_error_with_message, read_scan, test_table_setup, write_batch_to_table,
 };
-#[cfg(feature = "check-constraints-in-dev")]
 use url::Url;
 
 fn flat_schema() -> SchemaRef {
@@ -1279,7 +1274,6 @@ async fn property_update_without_updated_schema_keeps_the_schema() -> delta_kern
 /// Writes version 0 of a column-mapping table by hand, with fields `a` (ID 1) and `b` (ID 2) and
 /// `configuration` in addition to `delta.columnMapping.mode = name`. This reaches table states
 /// that `create_table` does not produce.
-#[cfg(feature = "check-constraints-in-dev")]
 async fn write_column_mapping_table(
     table_path: &str,
     writer_features: &[&str],
@@ -1358,5 +1352,44 @@ async fn updated_schema_is_rejected_on_tables_with_check_constraints(
         updated,
         "Updating the table schema is not supported on tables with CHECK constraints",
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::stale_property(Some("1"), Ok(3))]
+#[case::current_property(Some("5"), Ok(6))]
+#[case::missing_property(None, Err("delta.columnMapping.maxColumnId is not set"))]
+#[case::out_of_range_property(
+    Some("2147483648"),
+    Err("Table property `delta.columnMapping.maxColumnId`")
+)]
+#[case::unparsable_property(Some("-5"), Err("delta.columnMapping.maxColumnId is not set"))]
+#[tokio::test]
+async fn updated_schema_seeds_new_column_ids_from_max_column_id(
+    #[case] max_column_id_property: Option<&str>,
+    #[case] expected: Result<i64, &str>,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let configuration: Vec<_> = max_column_id_property
+        .map(|id| ("delta.columnMapping.maxColumnId", id))
+        .into_iter()
+        .collect();
+    let table_url = write_column_mapping_table(&table_path, &[], &configuration).await?;
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let updated = with_fields(appended(
+        &snapshot.schema(),
+        StructField::nullable("c", DataType::LONG),
+    ));
+    let expected_id = match expected {
+        Ok(id) => id,
+        Err(message) => {
+            assert_update_rejected(&snapshot, engine.as_ref(), updated, message);
+            return Ok(());
+        }
+    };
+    let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
+    let added = field(&committed.schema(), "c");
+    assert_eq!(added.column_mapping_id(), Some(expected_id));
+    assert_eq!(max_column_id(&committed), expected_id);
     Ok(())
 }
