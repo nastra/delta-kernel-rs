@@ -12,7 +12,7 @@ use crate::table_features::{
     ColumnMappingMode, TableFeature, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_to_existing_fields, assign_missing_nested_ids,
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
-    find_max_column_id_in_schema, get_column_mapping_mode_from_properties,
+    get_column_mapping_mode_from_properties,
 };
 use crate::table_properties::{
     COLUMN_MAPPING_MAX_COLUMN_ID, ENABLE_ICEBERG_COMPAT_V3, TableProperties,
@@ -75,7 +75,6 @@ pub(super) fn prepare_update_table_metadata(
             .next()
             .is_some();
     if assigns_nested_ids {
-        max_id = max_id.max(find_max_column_id_in_schema(&schema).unwrap_or(0));
         if let Some(with_nested_ids) = assign_missing_nested_ids(&schema, &mut max_id)? {
             schema = with_nested_ids;
             schema_changed = true;
@@ -208,6 +207,7 @@ mod tests {
     };
     use crate::table_features::{
         TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
+        find_max_column_id_in_schema,
     };
     use crate::table_properties::{
         COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V2,
@@ -812,12 +812,13 @@ mod tests {
     fn iceberg_compat_update_with_complete_nested_ids_keeps_schema() {
         let read_config = iceberg_compat_v2_table();
         let schema = read_config.logical_schema();
-        let mut max_id = find_max_column_id_in_schema(&schema).unwrap();
+        let mut max_id = 0;
         assert!(
             assign_missing_nested_ids(&schema, &mut max_id)
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(max_id, find_max_column_id_in_schema(&schema).unwrap());
         let requested = metadata_with_changes(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
         assert_eq!(

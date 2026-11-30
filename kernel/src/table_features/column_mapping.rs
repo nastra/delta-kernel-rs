@@ -511,14 +511,15 @@ pub(crate) fn assign_column_mapping_to_existing_fields(
     assign_column_mapping_metadata(&schema, max_id, false)
 }
 
-/// Assigns `delta.columnMapping.nested.ids` above `max_id` to the array and map slots of a
-/// column-mapped `schema` that have none, and advances `max_id` to the largest assigned id. Seed
-/// `max_id` with at least the largest id in `schema` (see [`find_max_column_id_in_schema`]).
-/// Returns `None` when every slot already has an id.
+/// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped
+/// `schema` that have none, above both `max_id` and every id already in `schema`. On return,
+/// `max_id` is at least the largest id in `schema`, including the assigned ones. Returns `None`
+/// when every slot already has an id.
 pub(crate) fn assign_missing_nested_ids(
     schema: &StructType,
     max_id: &mut i64,
 ) -> KernelResult<Option<StructType>> {
+    *max_id = (*max_id).max(find_max_column_id_in_schema(schema).unwrap_or(0));
     let max_id_before = *max_id;
     let with_nested_ids = assign_nested_cm_ids(schema, max_id)?;
     // Every assigned id advances `max_id`, so an unchanged `max_id` means an unchanged schema.
