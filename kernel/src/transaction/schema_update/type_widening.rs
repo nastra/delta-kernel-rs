@@ -256,4 +256,63 @@ mod tests {
         let result = validate_partition_column_type_change("p", &from, &to);
         assert_eq!(result.is_ok(), allowed, "{result:?}");
     }
+
+    fn with_history(field: StructField, history: Option<Value>) -> StructField {
+        match history {
+            Some(history) => field.add_metadata([(
+                ColumnMetadataKey::TypeChanges.as_ref(),
+                MetadataValue::Other(history),
+            )]),
+            None => field,
+        }
+    }
+
+    #[test]
+    fn widening_keeps_unmodeled_keys_of_the_existing_history() {
+        let history = json!([{ "fromType": "short", "toType": "integer", "tableVersion": 1 }]);
+        let current = with_history(StructField::nullable("i", DataType::INTEGER), Some(history));
+        let mut field = StructField {
+            data_type: DataType::LONG,
+            ..current.clone()
+        };
+        record_type_changes(&current, &mut field, "i", AllowedTypeWidening::Delta).unwrap();
+        assert_eq!(
+            field.metadata.get(ColumnMetadataKey::TypeChanges.as_ref()),
+            Some(&MetadataValue::Other(json!([
+                { "fromType": "short", "toType": "integer", "tableVersion": 1 },
+                { "fromType": "integer", "toType": "long" }
+            ])))
+        );
+    }
+
+    #[rstest]
+    #[case::history_added_to_a_field_without_one(
+        None,
+        Some(json!([{ "fromType": "short", "toType": "integer" }]))
+    )]
+    #[case::caller_appends_the_new_change(
+        Some(json!([{ "fromType": "short", "toType": "integer" }])),
+        Some(json!([
+            { "fromType": "short", "toType": "integer" },
+            { "fromType": "integer", "toType": "long" }
+        ]))
+    )]
+    fn caller_supplied_history_must_equal_the_current_one(
+        #[case] current_history: Option<Value>,
+        #[case] supplied_history: Option<Value>,
+    ) {
+        let current = with_history(
+            StructField::nullable("i", DataType::INTEGER),
+            current_history,
+        );
+        let mut field = with_history(StructField::nullable("i", DataType::LONG), supplied_history);
+        let error =
+            record_type_changes(&current, &mut field, "i", AllowedTypeWidening::Delta).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot change metadata 'delta.typeChanges' of existing field 'i'"),
+            "{error}"
+        );
+    }
 }
