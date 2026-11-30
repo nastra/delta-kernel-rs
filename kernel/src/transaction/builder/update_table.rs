@@ -437,7 +437,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
     // did not support generated columns, so a protocol upgrade cannot activate previously ignored
     // formulas.
 
-    // TODO(#3240): Validate that the two materialized row-tracking column names are distinct.
+    // TODO(#3240): Validate that delta.enableRowTracking=true has the required protocol support
+    // and that the two materialized row-tracking column names are distinct.
 
     // Read clustering columns from snapshot (returns None if clustering not enabled)
     let clustering_columns = read_snapshot
