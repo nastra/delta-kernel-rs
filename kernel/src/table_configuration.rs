@@ -1213,8 +1213,8 @@ impl TableConfiguration {
                 .filter(|feature| self.is_feature_supported(feature))
                 .collect();
             features.extend(new_reader_features);
-            // Every reader-writer feature must also be a reader feature. This also repairs the
-            // delta-spark shape with `columnMapping` listed only in `writerFeatures` (#3110).
+            // Every reader-writer feature must also be a reader feature. This also repairs tables
+            // that an older delta-spark wrote with `columnMapping` only in `writerFeatures`.
             for feature in &writer_features {
                 if feature.feature_type() == FeatureType::ReaderWriter
                     && !features.contains(feature)

@@ -165,9 +165,10 @@ fn validate_transitions(
 /// rejection of `deletionVectors` support on `icebergCompatV2` tables.
 fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
     validate_metadata_for_write(table_config)?;
-    // Not part of `validate_metadata_for_write`: CREATE TABLE still accepts inactive deletion
-    // vectors (#3225). The final protocol retains every read-protocol feature, so this also
-    // rejects deletion vectors that only the read protocol supports.
+    // Not part of `validate_metadata_for_write`: CREATE TABLE still accepts supported but inactive
+    // deletion vectors, and whether CREATE should reject them too is undecided. The final protocol
+    // retains every read-protocol feature, so this also rejects deletion vectors that only the
+    // read protocol supports.
     check_no_deletion_vectors_support(table_config)?;
     Ok(())
 }
