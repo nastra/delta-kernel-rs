@@ -581,6 +581,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::schema::{DataType, MetadataValue};
     use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
@@ -621,6 +623,57 @@ mod tests {
         .unwrap();
         let result = validate_partition_columns_unchanged(&metadata, &current, &updated);
         assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    #[test]
+    fn changing_the_history_of_a_nested_field_is_rejected() {
+        let history = |changes: Value| {
+            [(
+                ColumnMetadataKey::TypeChanges.as_ref(),
+                MetadataValue::Other(changes),
+            )]
+        };
+        let nested = |data_type: DataType, changes: Value| {
+            let inner = StructField {
+                data_type,
+                ..field_with_id("a", 2)
+            }
+            .add_metadata(history(changes));
+            StructType::try_new([StructField {
+                data_type: StructType::try_new([inner]).unwrap().into(),
+                ..field_with_id("s", 1)
+            }])
+            .unwrap()
+        };
+        let current = nested(
+            DataType::SHORT,
+            json!([{ "fromType": "byte", "toType": "short" }]),
+        );
+        // The caller widens `s.a` and replaces its history instead of keeping it.
+        let updated = nested(
+            DataType::INTEGER,
+            json!([{ "fromType": "short", "toType": "integer" }]),
+        );
+        let mut current_fields = HashMap::new();
+        for_each_struct_field(&current, |field| {
+            current_fields.extend(field.column_mapping_id().map(|id| (id, field)));
+            Ok(())
+        })
+        .unwrap();
+        let error = assign_field_identities(
+            &updated,
+            &current_fields,
+            &mut 2,
+            AllowedTypeWidening::Delta,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot change metadata 'delta.typeChanges' of existing field 's.a'"),
+            "{error}"
+        );
     }
 
     const TYPE_WIDENING: (&str, &str) = ("delta.enableTypeWidening", "true");

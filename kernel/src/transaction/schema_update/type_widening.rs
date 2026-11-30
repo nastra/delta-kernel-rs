@@ -222,4 +222,19 @@ mod tests {
         let error = collect_type_changes(&current, &updated, &[], "f").unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
+
+    #[test]
+    fn widening_a_field_with_a_non_array_history_is_rejected() {
+        let current = StructField::nullable("i", DataType::INTEGER).add_metadata([(
+            ColumnMetadataKey::TypeChanges.as_ref(),
+            MetadataValue::String("bogus".to_string()),
+        )]);
+        let mut field = StructField {
+            data_type: DataType::LONG,
+            ..current.clone()
+        };
+        let error =
+            record_type_changes(&current, &mut field, "i", AllowedTypeWidening::Delta).unwrap_err();
+        assert!(error.to_string().contains("non-array"), "{error}");
+    }
 }
