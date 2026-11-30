@@ -1326,9 +1326,8 @@ impl TableConfiguration {
         Ok(())
     }
 
-    /// Checks a configuration that a transaction commits as Metadata: Kernel must support writing
-    /// it, and it must pass the IcebergCompat V2 and V3 checks for `write`, the UniForm
-    /// configuration checks, and the row-tracking column-name checks.
+    /// Checks a configuration that a transaction commits as Metadata, running the IcebergCompat
+    /// checks that apply to `write`.
     pub(crate) fn ensure_metadata_write_supported(&self, write: MetadataWrite) -> Result<()> {
         self.ensure_write_supported()?;
         let context = match write {

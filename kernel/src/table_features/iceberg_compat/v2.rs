@@ -33,9 +33,8 @@ const V2_CHECKS: &[IcebergCompatCheck] = &[
 /// requires deletion vectors to be inactive: files written while deletion vectors were enabled may
 /// still carry them.
 ///
-/// Runs only for Metadata updates to an existing table; CREATE TABLE accepts this state. The final
-/// protocol of an update retains every read-protocol feature, so this also rejects deletion vectors
-/// that only the read protocol supports.
+/// The final protocol of an update retains every read-protocol feature, so this also rejects
+/// deletion vectors that only the read protocol supports.
 fn check_no_deletion_vectors_support(tc: &TableConfiguration) -> KernelResult<()> {
     if tc.is_feature_supported(&TableFeature::DeletionVectors) {
         return Err(KernelError::unsupported(format!(

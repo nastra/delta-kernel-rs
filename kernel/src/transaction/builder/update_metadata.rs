@@ -167,20 +167,15 @@ fn validate_transitions(
         old_properties.enable_iceberg_compat_v3.unwrap_or(false),
         new_properties.enable_iceberg_compat_v3.unwrap_or(false),
     ) {
-        (false, true) => {
-            return Err(KernelError::unsupported(format!(
-                "Cannot enable {ENABLE_ICEBERG_COMPAT_V3} on an existing table. Enablement is \
-                 only supported upon table creation."
-            )));
-        }
-        (true, false) => {
-            return Err(KernelError::unsupported(format!(
-                "Disabling {ENABLE_ICEBERG_COMPAT_V3} on an existing table is not allowed."
-            )));
-        }
-        _ => {}
+        (false, true) => Err(KernelError::unsupported(format!(
+            "Cannot enable {ENABLE_ICEBERG_COMPAT_V3} on an existing table. Enablement is only \
+             supported upon table creation."
+        ))),
+        (true, false) => Err(KernelError::unsupported(format!(
+            "Disabling {ENABLE_ICEBERG_COMPAT_V3} on an existing table is not allowed."
+        ))),
+        _ => Ok(enables_column_mapping),
     }
-    Ok(enables_column_mapping)
 }
 
 #[cfg(test)]
@@ -974,16 +969,12 @@ mod tests {
             StructField::nullable("f", DataType::file_type()),
         ]));
         let created = create_test_table(schema, &[("app.owner", "kernel")]);
-        let to_stable = |features: &mut Vec<TableFeature>| {
-            for feature in features.iter_mut() {
+        let read_config = with_protocol_features(&created, |reader_features, writer_features| {
+            for feature in reader_features.iter_mut().chain(writer_features.iter_mut()) {
                 if *feature == TableFeature::FileTypePreview {
                     *feature = TableFeature::FileType;
                 }
             }
-        };
-        let read_config = with_protocol_features(&created, |reader_features, writer_features| {
-            to_stable(reader_features);
-            to_stable(writer_features);
         });
         assert!(read_config.is_feature_supported(&TableFeature::FileType));
         assert!(!read_config.is_feature_supported(&TableFeature::FileTypePreview));
