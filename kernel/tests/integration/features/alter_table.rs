@@ -767,6 +767,14 @@ async fn add_complex_type_column(
     "already exists"
 )]
 #[case::non_nullable(&[], StructField::not_null("age", DataType::INTEGER), "non-nullable")]
+#[case::nested_non_nullable(
+    &[],
+    StructField::nullable(
+        "addr",
+        StructType::try_new([StructField::not_null("city", DataType::STRING)]).unwrap(),
+    ),
+    "Cannot add non-nullable field 'city' under 'addr'"
+)]
 #[tokio::test]
 async fn add_column_failures(
     #[case] properties: &[(&str, &str)],

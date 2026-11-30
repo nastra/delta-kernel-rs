@@ -403,6 +403,36 @@ mod tests {
         )],
         "Cannot add non-nullable field 'city' under 'addr'"
     )]
+    #[case::non_nullable_in_array_element(
+        simple_schema(),
+        vec![SchemaOperation::add_column(
+            None,
+            StructField::nullable(
+                "tags",
+                ArrayType::new(
+                    StructType::try_new([StructField::not_null("label", DataType::STRING)])
+                        .unwrap(),
+                    true,
+                ),
+            ),
+        )],
+        "Cannot add non-nullable field 'label' under 'tags'"
+    )]
+    #[case::non_nullable_in_map_value(
+        simple_schema(),
+        vec![SchemaOperation::add_column(
+            None,
+            StructField::nullable(
+                "attrs",
+                MapType::new(
+                    DataType::STRING,
+                    StructType::try_new([StructField::not_null("v", DataType::INTEGER)]).unwrap(),
+                    true,
+                ),
+            ),
+        )],
+        "Cannot add non-nullable field 'v' under 'attrs'"
+    )]
     #[case::non_nullable_in_nested_parent(
         nested_schema(),
         vec![SchemaOperation::add_column(
