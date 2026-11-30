@@ -2666,3 +2666,54 @@ async fn alter_on_iceberg_compat_v2_table_with_supported_inactive_deletion_vecto
     );
     Ok(())
 }
+
+/// The update-only deletion-vector check runs only when the transaction commits Metadata: on an
+/// icebergCompatV2 table whose protocol supports inactive deletion vectors, a data write without
+/// property changes commits, and a data write that also sets a property fails at `build()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_write_on_iceberg_compat_v2_table_with_supported_inactive_deletion_vectors()
+-> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[
+            ("delta.enableIcebergCompatV2", "true"),
+            ("delta.feature.deletionVectors", "supported"),
+        ],
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(
+            snapshot
+                .schema()
+                .as_ref()
+                .try_into_arrow()
+                .map_err(KernelError::from)?,
+        ),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a"])),
+        ],
+    )
+    .map_err(KernelError::from)?;
+
+    let written = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    assert_eq!(written.version(), 1);
+
+    let result = written
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(engine.as_ref(), committer());
+    assert_result_error_with_message(
+        result,
+        "Table features [deletionVectors] are incompatible with icebergCompatV2",
+    );
+    assert_eq!(
+        Snapshot::builder_for(&table_path)
+            .build(engine.as_ref())?
+            .version(),
+        1
+    );
+    Ok(())
+}
