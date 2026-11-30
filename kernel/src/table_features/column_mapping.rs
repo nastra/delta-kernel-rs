@@ -555,11 +555,13 @@ pub(crate) fn assign_iceberg_compat_nested_ids(
     let mut max_id = configured_max_id
         .unwrap_or(0)
         .max(find_max_column_id_in_schema(schema).unwrap_or(0));
+    let max_id_before = max_id;
     let with_nested_ids = assign_nested_cm_ids(schema, &mut max_id)?;
     if configured_max_id != Some(max_id) {
         configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
     }
-    if &with_nested_ids == schema.as_ref() {
+    // Every assigned id advances `max_id`, so an unchanged `max_id` means an unchanged schema.
+    if max_id == max_id_before {
         return Ok(schema.clone());
     }
     Ok(Arc::new(with_nested_ids))

@@ -59,6 +59,11 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// for a `TIMESTAMP_NTZ` column, `build()` adds the feature and the transaction also commits a
 /// Protocol action. Every feature the table already supports is kept.
 ///
+/// Whenever the transaction emits Metadata, `build()` validates the whole resulting table
+/// configuration, so any schema or property change can fail on existing table state it does not
+/// touch. On column-mapped IcebergCompat tables, `build()` also assigns missing nested
+/// column-mapping ids and updates `delta.columnMapping.maxColumnId`.
+///
 /// Set `data_change` when constructing the builder: `true` for logical data changes, or `false`
 /// for metadata-only changes and data-preserving rewrites. `ALTER TABLE` requires `false` and at
 /// least one schema or property change, while blind append requires `true`.
@@ -215,11 +220,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// adds always emit Metadata, including when every value already matches the current
     /// configuration. Data operations skip unchanged values so Metadata is emitted only when at
     /// least one added value actually changes.
-    ///
-    /// When Metadata is emitted, [`build`](Self::build) validates the whole resulting table
-    /// configuration, so a property update can fail on existing table state it does not touch. On
-    /// column-mapped IcebergCompat tables, it also assigns missing nested column-mapping ids and
-    /// updates `delta.columnMapping.maxColumnId`.
     pub fn with_table_properties_added<I, K, V>(mut self, properties: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -293,7 +293,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
 
     /// Adds a nullable field under `parent` in the table schema.
     ///
-    /// An empty `parent` targets the root schema. Path segments may traverse nested structs, array
+    /// An empty `parent` targets the root schema. At the root, the name must not equal a configured
+    /// materialized row-tracking column name. Path segments may traverse nested structs, array
     /// elements, map keys, and map values, but the resolved parent must be a struct. The field must
     /// be nullable, must not be a metadata column, and must not collide case-insensitively with a
     /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
@@ -520,7 +521,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
     // did not support generated columns, so a protocol upgrade cannot activate previously ignored
     // formulas.
 
-    // TODO(#3240): Validate that the two materialized row-tracking column names are distinct.
+    // TODO(#3240): Validate that delta.enableRowTracking=true has the required protocol support
+    // and that the two materialized row-tracking column names are distinct.
 
     // Read clustering columns from snapshot (returns None if clustering not enabled)
     let clustering_columns = read_snapshot
@@ -778,6 +780,7 @@ mod tests {
     use rstest::rstest;
     use rstest_reuse::{apply, template};
     use tempfile::TempDir;
+    use test_utils::assert_result_error_with_message;
 
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
@@ -792,6 +795,7 @@ mod tests {
     use crate::table_features::TableFeature;
     use crate::table_properties::{
         COLUMN_MAPPING_MODE, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
+        MATERIALIZED_ROW_ID_COLUMN_NAME,
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
@@ -1207,21 +1211,17 @@ mod tests {
             .table_configuration()
             .metadata()
             .configuration()
-            .get("delta.rowTracking.materializedRowIdColumnName")
+            .get(MATERIALIZED_ROW_ID_COLUMN_NAME)
             .unwrap()
             .clone();
 
-        let error = snapshot
+        let result = snapshot
             .clone()
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable(reserved_name, DataType::LONG))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
 
-        assert!(
-            error.to_string().contains("is reserved for internal use"),
-            "{error}"
-        );
+        assert_result_error_with_message(result, "is reserved for internal use");
         let reloaded = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
         assert_eq!(reloaded.version(), snapshot.version());
         Ok(())

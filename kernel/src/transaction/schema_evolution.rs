@@ -152,9 +152,6 @@ pub(crate) fn apply_schema_operations(
     for op in operations {
         let mut root = DataType::from(schema);
         match op {
-            // The caller derives the protocol features the field's data type needs (e.g.
-            // `timestampNtz`) in `prepare_update_table_metadata`, which also validates the final
-            // table configuration.
             SchemaOperation::AddColumn { parent, field } => {
                 reject_generated_or_identity_metadata(&field)?;
                 reject_metadata_columns(&field)?;

@@ -101,8 +101,8 @@ commit. See [Check constraints](./check_constraints.md) for the acknowledgement.
 
 ## Validation rules
 
-`add_column()` checks the new field at `build()` time. If any rule is violated,
-`build()` returns an error and no commit is attempted.
+`build()` checks each added field against these rules and validates the whole resulting table
+configuration. If any check fails, `build()` returns an error and no commit is attempted.
 
 | Rule | Why |
 |------|-----|
@@ -116,6 +116,11 @@ When the evolved schema needs a table feature that the protocol lacks, Kernel ad
 commit includes a Protocol action. For example, adding a `TIMESTAMP_NTZ` column adds the
 `timestampNtz` feature. Features the table already supports are kept. See
 [`UpdateTableTransactionBuilder`](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html).
+
+Every schema or property change validates the whole resulting table configuration at `build()`,
+so it can fail on existing table state it does not touch. For example, it fails when row tracking
+is enabled without materialized column names, or when an `icebergCompatV2` table's protocol
+supports `deletionVectors`.
 
 > [!NOTE]
 > Kernel rejects schema changes at `build()` when `icebergCompatV2`, `icebergCompatV3`, or
@@ -155,10 +160,8 @@ Feature-enabling properties (for example `delta.enableChangeDataFeed`), `delta.f
 unknown `delta.*` keys, and CHECK constraints are rejected. Setting properties does not change the
 protocol. Re-setting a property to its current value still counts as an `ALTER TABLE` change.
 
-`build()` validates the whole resulting table configuration, so a property update can fail on
-existing table state it does not touch. For example, it fails when row tracking is enabled without
-materialized column names, or when an `icebergCompatV2` table's protocol supports
-`deletionVectors`.
+Like a schema change, a property update validates the whole resulting table configuration (see
+[Validation rules](#validation-rules)).
 
 ```rust,ignore
 let result = snapshot
