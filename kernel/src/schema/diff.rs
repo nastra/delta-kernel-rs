@@ -960,6 +960,19 @@ mod tests {
         column_name!("x"),
         column_name!("s.x")
     )]
+    #[case::out_of_dropped_parent(
+        schema! {
+            (create_field_with_id(
+                "s",
+                schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+                true,
+                2,
+            )),
+        },
+        schema! { (create_field_with_id("x", DataType::STRING, true, 3)) },
+        column_name!("s.x"),
+        column_name!("x")
+    )]
     #[case::between_map_key_and_value(
         map_with_inner_field_in(true),
         map_with_inner_field_in(false),
