@@ -6,28 +6,27 @@
 //! validates the final table configuration. It mirrors the update path of Delta Kernel Java's
 //! `TransactionMetadataFactory`.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::create_table::add_schema_required_features;
 use crate::actions::{Metadata, Protocol};
-use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField, StructType};
+use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, LEGACY_READER_FEATURES, LEGACY_WRITER_FEATURES,
-    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
-    V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, check_no_deletion_vectors_support, assign_column_mapping_metadata,
-    assign_nested_cm_ids, drop_column_mapping_metadata, ensure_domain_metadata_dependency,
-    extract_enabled_reader_features, find_max_column_id_in_schema,
-    get_column_mapping_mode_from_properties, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, IcebergCompatValidationContext, LEGACY_READER_FEATURES,
+    LEGACY_WRITER_FEATURES, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
+    TableFeature, V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists,
+    assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
+    check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
+    extract_enabled_reader_features, get_column_mapping_mode_from_properties,
+    validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
-    COLUMN_MAPPING_MAX_COLUMN_ID, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
-    ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-    MATERIALIZED_ROW_ID_COLUMN_NAME, TableProperties, UNIVERSAL_FORMAT_ENABLED_FORMATS,
+    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING,
+    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    UNIVERSAL_FORMAT_ENABLED_FORMATS,
 };
-use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Result};
 
 /// The values `delta.universalFormat.enabledFormats` may list.
@@ -312,75 +311,6 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
     Ok(())
 }
 
-/// Assigns column-mapping ids and physical names to every field of `schema` and records the new
-/// `delta.columnMapping.maxColumnId` in `configuration`. Each physical name is the field's current
-/// name, as in Java's `ColumnMapping.assignColumnIdAndPhysicalNameToField` with
-/// `isNewTable = false`.
-///
-/// Column-mapping annotations left over from earlier history are dropped first: with mapping
-/// disabled they do not describe the data files, which were written with the field names.
-fn assign_column_mapping_to_existing_fields(
-    schema: &StructType,
-    configuration: &mut HashMap<String, String>,
-) -> KernelResult<SchemaRef> {
-    /// Sets each field's physical name to its name. Variant and file sub-fields are left as they
-    /// are, as CREATE TABLE does.
-    struct FieldNameAsPhysicalName;
-    impl<'a> SchemaTransform<'a> for FieldNameAsPhysicalName {
-        transform_output_type!(|'a, T| Cow<'a, T>);
-        fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
-            let mut field = field.clone();
-            field.data_type = self.transform(&field.data_type).into_owned();
-            field.metadata.insert(
-                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref().into(),
-                MetadataValue::String(field.name.clone()),
-            );
-            Cow::Owned(field)
-        }
-        fn transform_variant(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
-            Cow::Borrowed(stype)
-        }
-        fn transform_file(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
-            Cow::Borrowed(stype)
-        }
-    }
-    let schema = drop_column_mapping_metadata(schema);
-    let schema = FieldNameAsPhysicalName
-        .transform_struct(&schema)
-        .into_owned();
-    let mut max_id = TableProperties::from(configuration.iter())
-        .column_mapping_max_column_id
-        .unwrap_or(0);
-    let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
-    configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
-    Ok(Arc::new(schema))
-}
-
-/// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped `schema`
-/// that have none, as Java's `ColumnMapping.rewriteFieldIdsForIceberg` does. Records the new
-/// `delta.columnMapping.maxColumnId` in `configuration` when ids are assigned or when the
-/// configured value is lower than the largest id in `schema`, as Java's
-/// `ColumnMapping.assignColumnIdAndPhysicalName` does. Returns `schema` itself when every slot
-/// already has an id.
-fn assign_iceberg_compat_nested_ids(
-    schema: &SchemaRef,
-    configuration: &mut HashMap<String, String>,
-) -> KernelResult<SchemaRef> {
-    let configured_max_id =
-        TableProperties::from(configuration.iter()).column_mapping_max_column_id;
-    let mut max_id = configured_max_id
-        .unwrap_or(0)
-        .max(find_max_column_id_in_schema(schema).unwrap_or(0));
-    let with_nested_ids = assign_nested_cm_ids(schema, &mut max_id)?;
-    if configured_max_id != Some(max_id) {
-        configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
-    }
-    if &with_nested_ids == schema.as_ref() {
-        return Ok(schema.clone());
-    }
-    Ok(Arc::new(with_nested_ids))
-}
-
 /// Adds `new_reader_features` and `new_writer_features` to the protocol of `table_config`,
 /// retaining every feature the protocol already supports, including features implied by legacy
 /// versions.
@@ -436,6 +366,7 @@ fn upgrade_protocol(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -445,13 +376,15 @@ mod tests {
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::object_store::memory::InMemory;
-    use crate::schema::{ArrayType, DataType, MapType, StructField, schema_ref};
+    use crate::schema::{ArrayType, DataType, MapType, StructField, StructType, schema_ref};
     use crate::table_properties::{
-        COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS, ENABLE_IN_COMMIT_TIMESTAMPS,
-        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
+        COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS,
+        ENABLE_IN_COMMIT_TIMESTAMPS, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
+    use crate::transforms::{SchemaTransform, transform_output_type};
     use crate::unit_test_utils::{load_test_table, test_schema_flat};
 
     fn create_test_table(schema: SchemaRef, properties: &[(&str, &str)]) -> TableConfiguration {

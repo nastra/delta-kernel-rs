@@ -5,6 +5,7 @@
 //! - Write-side: Schema transformation for assigning IDs and physical names
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
@@ -15,9 +16,9 @@ use super::TableFeature;
 use crate::actions::Protocol;
 use crate::schema::{
     ArrayType, ColumnMetadataKey, ColumnName, DataType, ExistingColumnMappingAnnotations,
-    MakePhysical, MapType, MetadataValue, Schema, StructField, StructType,
+    MakePhysical, MapType, MetadataValue, Schema, SchemaRef, StructField, StructType,
 };
-use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
+use crate::table_properties::{COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, TableProperties};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult};
 
@@ -473,6 +474,75 @@ type NestedFieldIds = serde_json::Map<String, serde_json::Value>;
 /// fields), so their ids are reserved rather than stored.
 const FILE_SUBFIELD_ID_COUNT: i64 = 6;
 
+/// Assigns column-mapping ids and physical names to every field of `schema` and records the new
+/// `delta.columnMapping.maxColumnId` in `configuration`. Each physical name is the field's current
+/// name, as in Java's `ColumnMapping.assignColumnIdAndPhysicalNameToField` with
+/// `isNewTable = false`.
+///
+/// Column-mapping annotations left over from earlier history are dropped first: with mapping
+/// disabled they do not describe the data files, which were written with the field names.
+pub(crate) fn assign_column_mapping_to_existing_fields(
+    schema: &StructType,
+    configuration: &mut HashMap<String, String>,
+) -> KernelResult<SchemaRef> {
+    /// Sets each field's physical name to its name. Variant and file sub-fields are left as they
+    /// are, as CREATE TABLE does.
+    struct FieldNameAsPhysicalName;
+    impl<'a> SchemaTransform<'a> for FieldNameAsPhysicalName {
+        transform_output_type!(|'a, T| Cow<'a, T>);
+        fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
+            let mut field = field.clone();
+            field.data_type = self.transform(&field.data_type).into_owned();
+            field.metadata.insert(
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref().into(),
+                MetadataValue::String(field.name.clone()),
+            );
+            Cow::Owned(field)
+        }
+        fn transform_variant(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
+            Cow::Borrowed(stype)
+        }
+        fn transform_file(&mut self, stype: &'a StructType) -> Cow<'a, StructType> {
+            Cow::Borrowed(stype)
+        }
+    }
+    let schema = drop_column_mapping_metadata(schema);
+    let schema = FieldNameAsPhysicalName
+        .transform_struct(&schema)
+        .into_owned();
+    let mut max_id = TableProperties::from(configuration.iter())
+        .column_mapping_max_column_id
+        .unwrap_or(0);
+    let schema = assign_column_mapping_metadata(&schema, &mut max_id, false)?;
+    configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
+    Ok(Arc::new(schema))
+}
+
+/// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped `schema`
+/// that have none, as Java's `ColumnMapping.rewriteFieldIdsForIceberg` does. Records the new
+/// `delta.columnMapping.maxColumnId` in `configuration` when ids are assigned or when the
+/// configured value is lower than the largest id in `schema`, as Java's
+/// `ColumnMapping.assignColumnIdAndPhysicalName` does. Returns `schema` itself when every slot
+/// already has an id.
+pub(crate) fn assign_iceberg_compat_nested_ids(
+    schema: &SchemaRef,
+    configuration: &mut HashMap<String, String>,
+) -> KernelResult<SchemaRef> {
+    let configured_max_id =
+        TableProperties::from(configuration.iter()).column_mapping_max_column_id;
+    let mut max_id = configured_max_id
+        .unwrap_or(0)
+        .max(find_max_column_id_in_schema(schema).unwrap_or(0));
+    let with_nested_ids = assign_nested_cm_ids(schema, &mut max_id)?;
+    if configured_max_id != Some(max_id) {
+        configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
+    }
+    if &with_nested_ids == schema.as_ref() {
+        return Ok(schema.clone());
+    }
+    Ok(Arc::new(with_nested_ids))
+}
+
 /// If `data_type` is a `file`, advances `max_id` past the ids reserved for its sub-fields, given
 /// that the `file` itself has id `id`. A no-op for every other type.
 fn reserve_file_subfield_ids(data_type: &DataType, id: i64, max_id: &mut i64) -> KernelResult<()> {
@@ -697,10 +767,7 @@ fn flat_cm_info_for_nested_data_type(
 /// Ids already recorded for a slot are kept, so updates to an IcebergCompat table only assign ids
 /// to slots that have none. A recorded annotation that is not a JSON object, or a recorded slot id
 /// that is not an integer, is an error.
-pub(crate) fn assign_nested_cm_ids(
-    schema: &StructType,
-    max_id: &mut i64,
-) -> KernelResult<StructType> {
+fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<StructType> {
     fn walk(
         data_type: &DataType,
         max_id: &mut i64,
