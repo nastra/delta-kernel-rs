@@ -1206,7 +1206,8 @@ mod tests {
     use crate::metrics::MetricEvent;
     use crate::scan::data_skipping::stats_schema::StripFieldMetadataTransform;
     use crate::schema::{
-        ColumnMetadataKey, DataType, MetadataValue, StructField, schema, schema_ref, try_schema,
+        ArrayType, ColumnMetadataKey, DataType, MetadataValue, StructField, schema, schema_ref,
+        try_schema,
     };
     use crate::table_features::FeatureType;
     use crate::table_properties::{
@@ -1787,9 +1788,21 @@ mod tests {
         );
     }
 
+    fn collated_schema() -> SchemaRef {
+        Arc::new(StructType::new_unchecked([StructField::nullable(
+            "name",
+            DataType::STRING,
+        )
+        .with_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(serde_json::json!({ "name": "test.ASCII_CI" })),
+        )])]))
+    }
+
     #[rstest::rstest]
     #[case::variant_top_level(
         schema_ref! { not_null "id": INTEGER, nullable "v": (DataType::unshredded_variant()) },
+        &[TableFeature::VariantType],
         &[TableFeature::VariantType],
     )]
     #[case::variant_nested(
@@ -1798,9 +1811,11 @@ mod tests {
             nullable "nested": { nullable "inner_v": (DataType::unshredded_variant()) },
         },
         &[TableFeature::VariantType],
+        &[TableFeature::VariantType],
     )]
     #[case::ntz_top_level(
         schema_ref! { not_null "id": INTEGER, nullable "ts": TIMESTAMP_NTZ },
+        &[TableFeature::TimestampWithoutTimezone],
         &[TableFeature::TimestampWithoutTimezone],
     )]
     #[case::ntz_nested(
@@ -1808,6 +1823,7 @@ mod tests {
             not_null "id": INTEGER,
             nullable "nested": { nullable "inner_ts": TIMESTAMP_NTZ },
         },
+        &[TableFeature::TimestampWithoutTimezone],
         &[TableFeature::TimestampWithoutTimezone],
     )]
     #[case::both_variant_and_ntz(
@@ -1817,49 +1833,27 @@ mod tests {
             nullable "ts": TIMESTAMP_NTZ,
         },
         &[TableFeature::VariantType, TableFeature::TimestampWithoutTimezone],
+        &[TableFeature::VariantType, TableFeature::TimestampWithoutTimezone],
     )]
-    #[case::no_special_types(
-        test_schema(),
-        &[],
+    #[case::file_nested_in_array(
+        schema_ref! { nullable "a": (ArrayType::new(DataType::file_type(), true)) },
+        &[TableFeature::FileTypePreview],
+        &[TableFeature::FileTypePreview],
     )]
+    #[case::collated_string(collated_schema(), &[], &[TableFeature::Collations])]
+    #[case::no_special_types(test_schema(), &[], &[])]
     fn test_schema_driven_feature_auto_enablement(
         #[case] schema: SchemaRef,
-        #[case] expected_features: &[TableFeature],
+        #[case] expected_reader_features: &[TableFeature],
+        #[case] expected_writer_features: &[TableFeature],
     ) {
-        let mut validated = ValidatedTableProperties {
-            properties: HashMap::new(),
-            reader_features: vec![],
-            writer_features: vec![],
-        };
+        let mut reader_features = vec![];
+        let mut writer_features = vec![];
 
-        add_schema_required_features(
-            &schema,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
+        add_schema_required_features(&schema, &mut reader_features, &mut writer_features);
 
-        for feature in expected_features {
-            assert!(
-                validated.reader_features.contains(feature),
-                "Expected {feature:?} in reader_features"
-            );
-            assert!(
-                validated.writer_features.contains(feature),
-                "Expected {feature:?} in writer_features"
-            );
-        }
-        assert_eq!(
-            validated.reader_features.len(),
-            expected_features.len(),
-            "Unexpected extra reader features: {:?}",
-            validated.reader_features
-        );
-        assert_eq!(
-            validated.writer_features.len(),
-            expected_features.len(),
-            "Unexpected extra writer features: {:?}",
-            validated.writer_features
-        );
+        assert_eq!(reader_features, expected_reader_features);
+        assert_eq!(writer_features, expected_writer_features);
     }
 
     #[rstest::rstest]
