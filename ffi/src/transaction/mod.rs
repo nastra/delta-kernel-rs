@@ -4618,8 +4618,8 @@ mod tests {
         }
     }
 
-    /// Opens an engine handle and snapshot handle for `table_url` and starts
-    /// [`alter_clustering_builder_via_ffi`] on them.
+    /// Opens an engine handle for `table_url` and starts [`alter_clustering_builder_via_ffi`] on
+    /// its latest snapshot. The builder holds its own reference to the snapshot.
     fn open_alter_clustering_via_ffi(
         store: Arc<DynObjectStore>,
         table_url: &Url,
@@ -4627,7 +4627,6 @@ mod tests {
         columns: Option<Vec<Vec<&str>>>,
     ) -> delta_kernel::Result<(
         Handle<SharedExternEngine>,
-        Handle<SharedSnapshot>,
         Handle<ExclusiveUpdateTableTransactionBuilder>,
     )> {
         let engine = engine_handle_for_store(store);
@@ -4635,7 +4634,8 @@ mod tests {
             .build(test_engine)?
             .into();
         let builder = alter_clustering_builder_via_ffi(&snapshot, &engine, columns);
-        Ok((engine, snapshot, builder))
+        unsafe { free_snapshot(snapshot) };
+        Ok((engine, builder))
     }
 
     /// Commits [`alter_clustering_builder_via_ffi`] and returns the reloaded snapshot.
@@ -4645,14 +4645,13 @@ mod tests {
         test_engine: &dyn delta_kernel::Engine,
         columns: Option<Vec<Vec<&str>>>,
     ) -> delta_kernel::Result<delta_kernel::SnapshotRef> {
-        let (engine, snapshot_handle, builder) =
+        let (engine, builder) =
             open_alter_clustering_via_ffi(store, table_url, test_engine, columns)?;
         let txn =
             ok_or_panic(unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) });
         let committed = ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });
         unsafe {
             free_committed_transaction(committed);
-            free_snapshot(snapshot_handle);
             free_engine(engine);
         }
         Snapshot::builder_for(table_url.clone()).build(test_engine)
@@ -4707,7 +4706,7 @@ mod tests {
             schema_ref! { nullable "id": INTEGER },
             &test_engine,
         )?;
-        let (engine, snapshot_handle, builder) =
+        let (engine, builder) =
             open_alter_clustering_via_ffi(store, &table_url, &test_engine, None)?;
 
         let invalid_bytes = [0xff];
@@ -4742,7 +4741,6 @@ mod tests {
         };
         assert_extern_result_error_with_message(result, expected, None);
         unsafe {
-            free_snapshot(snapshot_handle);
             free_engine(engine);
         }
         Ok(())
@@ -4759,7 +4757,7 @@ mod tests {
             schema_ref! { nullable "id": INTEGER },
             &test_engine,
         )?;
-        let (engine, snapshot_handle, builder) = open_alter_clustering_via_ffi(
+        let (engine, builder) = open_alter_clustering_via_ffi(
             store,
             &table_url,
             &test_engine,
@@ -4769,7 +4767,6 @@ mod tests {
         let result = unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) };
         assert_extern_result_error_contains(result, FFIKernelError::GenericError, "not found");
         unsafe {
-            free_snapshot(snapshot_handle);
             free_engine(engine);
         }
         let snapshot = Snapshot::builder_for(table_url.clone()).build(&test_engine)?;

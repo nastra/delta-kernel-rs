@@ -96,6 +96,12 @@ fn physical_path(schema: &StructType, logical: &ColumnName) -> ColumnName {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ReadFrom {
+    Checkpoint,
+    Crc,
+}
+
 fn assert_clustering_features(snapshot: &Snapshot) {
     let table_config = snapshot.table_configuration();
     assert!(table_config.is_feature_supported(&TableFeature::ClusteredTable));
@@ -283,13 +289,17 @@ async fn write_changes_clustering_columns_and_adds_files_in_one_commit(
 
 /// A clustering change in a later commit, including a cleared list, is read back from a
 /// checkpoint or a CRC file, and time travel to the create commit still sees the original
-/// columns. Kernel cannot write a CRC file incrementally after ALTER TABLE, so the CRC case
-/// changes the columns in a write.
+/// columns. The CRC case changes the columns in a write, since Kernel writes an incremental CRC
+/// only after a write.
 #[rstest]
+#[case::alter_then_checkpoint(UpdateTableOperation::AlterTable, false, ReadFrom::Checkpoint)]
+#[case::write_then_crc(UpdateTableOperation::Write, true, ReadFrom::Crc)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clustering_change_is_read_after_checkpoint_or_crc_and_with_time_travel(
+    #[case] operation: UpdateTableOperation,
+    #[case] data_change: bool,
+    #[case] read_from: ReadFrom,
     #[values(vec![column_name!("name")], vec![])] requested: Vec<ColumnName>,
-    #[values(true, false)] use_checkpoint: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (temp_dir, table_path, engine) = test_table_setup_mt()?;
     let created = create(
@@ -298,27 +308,39 @@ async fn clustering_change_is_read_after_checkpoint_or_crc_and_with_time_travel(
         DataLayout::clustered(["id"]),
         "none",
     )?;
-    let (operation, data_change) = if use_checkpoint {
-        (UpdateTableOperation::AlterTable, false)
-    } else {
-        (UpdateTableOperation::Write, true)
-    };
     let altered = created
         .update_table(operation, "test-engine", data_change)
         .with_clustering_columns(requested.clone())
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    if use_checkpoint {
-        reload(&table_path, engine.as_ref())?.checkpoint(engine.as_ref(), None)?;
-    } else {
-        let (result, _) = altered.write_checksum(engine.as_ref())?;
-        assert_eq!(result, ChecksumWriteResult::Written);
-        let crc_path = temp_dir
-            .path()
-            .join("_delta_log")
-            .join(format!("{:020}.crc", 1));
-        assert!(crc_path.exists());
+    match read_from {
+        ReadFrom::Checkpoint => {
+            reload(&table_path, engine.as_ref())?.checkpoint(engine.as_ref(), None)?;
+        }
+        ReadFrom::Crc => {
+            let (result, _) = altered.write_checksum(engine.as_ref())?;
+            assert_eq!(result, ChecksumWriteResult::Written);
+            // The reload can fall back to log replay, so check the domain in the CRC itself.
+            let crc_path = temp_dir
+                .path()
+                .join("_delta_log")
+                .join(format!("{:020}.crc", 1));
+            let crc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crc_path)?)?;
+            let domain = crc["domainMetadata"]
+                .as_array()
+                .expect("CRC tracks domain metadata")
+                .iter()
+                .find(|domain| domain["domain"] == "delta.clustering")
+                .expect("CRC has the clustering domain");
+            let config: serde_json::Value =
+                serde_json::from_str(domain["configuration"].as_str().unwrap())?;
+            let expected: Vec<Vec<String>> = requested
+                .iter()
+                .map(|column| column.path().iter().map(|s| s.to_string()).collect())
+                .collect();
+            assert_eq!(config["clusteringColumns"], serde_json::json!(expected));
+        }
     }
 
     let latest = reload(&table_path, engine.as_ref())?;
@@ -487,6 +509,7 @@ async fn clustering_a_partitioned_table_is_rejected(
         (UpdateTableOperation::Write, true)
     )]
     operation: (UpdateTableOperation, bool),
+    #[values(false, true)] with_other_changes: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let created = create(
@@ -497,13 +520,19 @@ async fn clustering_a_partitioned_table_is_rejected(
     )?;
 
     let (operation, data_change) = operation;
-    let result = Arc::clone(&created)
+    let mut builder = Arc::clone(&created)
         .update_table(operation, "test-engine", data_change)
-        .with_clustering_columns(requested)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .with_clustering_columns(requested);
+    if with_other_changes {
+        builder = builder
+            .add_column(StructField::nullable("extra", DataType::LONG))
+            .with_table_properties_added([("app.owner", "kernel")]);
+    }
+    let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
     assert!(matches!(
         result,
-        Err(Error::Kernel(KernelError::InvalidTransactionState(_)))
+        Err(Error::Kernel(KernelError::InvalidTransactionState(message)))
+        if message.starts_with("clustering columns cannot be set on a partitioned table")
     ));
 
     let snapshot = reload(&table_path, engine.as_ref())?;
