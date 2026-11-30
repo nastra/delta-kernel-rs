@@ -7,7 +7,7 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, column_name};
 use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType, schema_ref};
-use delta_kernel::snapshot::{Snapshot, SnapshotRef};
+use delta_kernel::snapshot::{ChecksumWriteResult, Snapshot, SnapshotRef};
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
@@ -281,27 +281,47 @@ async fn write_changes_clustering_columns_and_adds_files_in_one_commit(
     Ok(())
 }
 
-/// A clustering change in a later commit is read back after a checkpoint, and time travel to
-/// the create commit still sees the original columns.
+/// A clustering change in a later commit, including a cleared list, is read back from a
+/// checkpoint or a CRC file, and time travel to the create commit still sees the original
+/// columns. Kernel cannot write a CRC file incrementally after ALTER TABLE, so the CRC case
+/// changes the columns in a write.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clustering_change_is_read_after_checkpoint_and_with_time_travel()
--> Result<(), Box<dyn std::error::Error>> {
-    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+async fn clustering_change_is_read_after_checkpoint_or_crc_and_with_time_travel(
+    #[values(vec![column_name!("name")], vec![])] requested: Vec<ColumnName>,
+    #[values(true, false)] use_checkpoint: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (temp_dir, table_path, engine) = test_table_setup_mt()?;
     let created = create(
         &table_path,
         engine.as_ref(),
         DataLayout::clustered(["id"]),
         "none",
     )?;
-    alter_clustering(&created, engine.as_ref(), vec![column_name!("name")])?;
-    reload(&table_path, engine.as_ref())?.checkpoint(engine.as_ref(), None)?;
+    let (operation, data_change) = if use_checkpoint {
+        (UpdateTableOperation::AlterTable, false)
+    } else {
+        (UpdateTableOperation::Write, true)
+    };
+    let altered = created
+        .update_table(operation, "test-engine", data_change)
+        .with_clustering_columns(requested.clone())
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    if use_checkpoint {
+        reload(&table_path, engine.as_ref())?.checkpoint(engine.as_ref(), None)?;
+    } else {
+        let (result, _) = altered.write_checksum(engine.as_ref())?;
+        assert_eq!(result, ChecksumWriteResult::Written);
+        let crc_path = temp_dir.path().join("_delta_log").join(format!("{:020}.crc", 1));
+        assert!(crc_path.exists());
+    }
 
     let latest = reload(&table_path, engine.as_ref())?;
     assert_eq!(latest.version(), 1);
-    assert_eq!(
-        physical_keys(&latest, engine.as_ref())?,
-        Some(vec![column_name!("name")])
-    );
+    assert_clustering_features(&latest);
+    assert_eq!(physical_keys(&latest, engine.as_ref())?, Some(requested));
     let original = Snapshot::builder_for(delta_kernel::try_parse_uri(&table_path)?)
         .at_version(0)
         .build(engine.as_ref())?;
@@ -309,6 +329,50 @@ async fn clustering_change_is_read_after_checkpoint_and_with_time_travel()
         physical_keys(&original, engine.as_ref())?,
         Some(vec![column_name!("id")])
     );
+    Ok(())
+}
+
+/// Clearing the clustering columns in a write stops forcing statistics for the old key in the
+/// same commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_that_clears_clustering_columns_stops_forcing_stats_for_old_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let schema = schema_ref! {
+        nullable "id": INTEGER,
+        nullable "name": STRING,
+    };
+    let created = create_table(&table_path, schema, "test-engine", true)
+        .with_data_layout(DataLayout::clustered(["name"]))
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    let mut txn = created
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_clustering_columns(vec![])
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    assert!(!txn.stats_columns().contains(&column_name!("name")));
+    let write_context = txn.write_state()?.write_context_builder().build()?;
+    let batch = generate_batch(vec![
+        ("id", vec![1, 2].into_arrow_array()),
+        ("name", vec!["a", "b"].into_arrow_array()),
+    ])?;
+    let add_files = engine
+        .write_parquet(&ArrowEngineData::new(batch), &write_context)
+        .await?;
+    txn.add_files(add_files);
+    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+
+    assert_eq!(physical_keys(&snapshot, engine.as_ref())?, Some(vec![]));
+    let add_infos = read_add_infos(&snapshot, engine.as_ref())?;
+    let [new_file] = add_infos.as_slice() else {
+        panic!("expected one file");
+    };
+    let stats = new_file.stats.as_ref().expect("new file has stats");
+    assert!(stats[MIN_VALUES].get("id").is_some());
+    assert!(stats[MIN_VALUES].get("name").is_none());
     Ok(())
 }
 
