@@ -14,9 +14,7 @@ use crate::table_features::{
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
     get_column_mapping_mode_from_properties,
 };
-use crate::table_properties::{
-    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING,
-};
+use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V3, ENABLE_ROW_TRACKING};
 use crate::{KernelError, KernelResult, Result};
 
 /// Table configuration that an update to an existing table commits.
@@ -40,7 +38,8 @@ pub(super) struct PreparedUpdateTableMetadata {
 ///   change. Enabling `name` assigns ids to the existing fields and uses their current names as
 ///   physical names, since the existing data files were written with those names.
 /// - Row tracking and `icebergCompatV3` cannot be enabled or disabled.
-/// - When column mapping and IcebergCompat V2 or V3 are enabled, array and map slots without
+/// - When column mapping and IcebergCompat V2 or V3 are enabled on `read_config` (column mapping
+///   also when this update enables it), array and map slots without
 ///   `delta.columnMapping.nested.ids` are assigned ids.
 ///
 /// The final configuration must pass the write-time checks CREATE TABLE also runs (Kernel write
@@ -63,7 +62,14 @@ pub(super) fn prepare_update_table_metadata(
     if enables_column_mapping {
         schema = assign_column_mapping_to_existing_fields(&schema, &mut configuration)?;
     }
-    if new_mode != ColumnMappingMode::None && is_iceberg_compat_enabled(&configuration) {
+    // Gate on the resolved read configuration, as `apply_schema_changes` does: a property is
+    // ignored when the protocol does not support its feature.
+    let column_mapping_active =
+        enables_column_mapping || read_config.column_mapping_mode() != ColumnMappingMode::None;
+    let iceberg_compat_active = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
+        .iter()
+        .any(|feature| read_config.is_feature_enabled(feature));
+    if column_mapping_active && iceberg_compat_active {
         schema = assign_iceberg_compat_nested_ids(&schema, &mut configuration)?;
     }
     let requested = if Arc::ptr_eq(&schema, &original_schema) {
@@ -107,12 +113,6 @@ pub(super) fn prepare_update_table_metadata(
         table_config,
         should_emit_protocol,
     })
-}
-
-fn is_iceberg_compat_enabled(configuration: &HashMap<String, String>) -> bool {
-    [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3]
-        .iter()
-        .any(|key| is_property_true(configuration, key))
 }
 
 /// Rejects configuration transitions that Kernel does not support on existing tables.
@@ -194,9 +194,10 @@ mod tests {
     };
     use crate::table_properties::{
         COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS,
-        ENABLE_IN_COMMIT_TIMESTAMPS, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
-        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
-        MATERIALIZED_ROW_ID_COLUMN_NAME, UNIVERSAL_FORMAT_ENABLED_FORMATS,
+        ENABLE_ICEBERG_COMPAT_V2, ENABLE_IN_COMMIT_TIMESTAMPS,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
+        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
+        UNIVERSAL_FORMAT_ENABLED_FORMATS,
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
@@ -714,6 +715,43 @@ mod tests {
                 (ENABLE_ICEBERG_COMPAT_V2, "true"),
             ],
         )
+    }
+
+    /// Properties whose feature the protocol does not support do not trigger nested-id assignment.
+    #[rstest]
+    #[case::iceberg_compat_unsupported(&[(COLUMN_MAPPING_MODE, "name")])]
+    #[case::column_mapping_unsupported(&[])]
+    fn property_update_ignores_unsupported_iceberg_compat_or_column_mapping(
+        #[case] create_properties: &[(&str, &str)],
+    ) {
+        let schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "arr",
+            ArrayType::new(DataType::INTEGER, true),
+        )]));
+        let created = create_test_table(schema, create_properties);
+        let read_config = with_pm(
+            &created,
+            Some(with_configuration(
+                &created,
+                &[
+                    (COLUMN_MAPPING_MODE, Some("name")),
+                    (ENABLE_ICEBERG_COMPAT_V2, Some("true")),
+                ],
+            )),
+            None,
+        );
+        assert!(!read_config.is_feature_supported(&TableFeature::IcebergCompatV2));
+
+        let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
+        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+
+        let config = &prepared.table_config;
+        assert!(!prepared.should_emit_protocol);
+        assert_eq!(config.logical_schema(), read_config.logical_schema());
+        assert_eq!(
+            config.table_properties().column_mapping_max_column_id,
+            read_config.table_properties().column_mapping_max_column_id
+        );
     }
 
     #[rstest]
