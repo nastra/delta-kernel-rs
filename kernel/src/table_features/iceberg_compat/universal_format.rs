@@ -29,7 +29,9 @@ pub(crate) fn validate_universal_format(table_config: &TableConfiguration) -> Ke
 
 /// Validates an `enabledFormats` value given how many IcebergCompat versions are enabled.
 fn validate_universal_format_value(value: &str, enabled_compat_count: usize) -> KernelResult<()> {
-    // Trailing empty segments are dropped, so `iceberg,` is valid.
+    // Matches Java `TableConfig.parseStringSet`: an empty value lists no formats, and trailing
+    // empty segments are dropped as by Java `String.split`, so `iceberg,` is valid while
+    // `iceberg,,hudi` is not.
     let formats: Vec<&str> = value
         .trim_end_matches(',')
         .split_terminator(',')
@@ -48,16 +50,16 @@ fn validate_universal_format_value(value: &str, enabled_compat_count: usize) -> 
     let compat_keys = [ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3];
     if iceberg_enabled && enabled_compat_count == 0 {
         return Err(KernelError::generic(format!(
-            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': One of {} \
-             must be enabled, with the property set to \"true\" and the table feature \
-             supported, to enable iceberg uniform format.",
+            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': 'iceberg'. \
+             One of {} must be set to \"true\" to enable iceberg uniform format, and the \
+             protocol must support its table feature.",
             compat_keys.join(" or ")
         )));
     }
     if enabled_compat_count > 1 {
         return Err(KernelError::generic(format!(
-            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': '{}' cannot \
-             be enabled at the same time.",
+            "Invalid value for table property '{UNIVERSAL_FORMAT_ENABLED_FORMATS}': 'iceberg'. \
+             '{}' cannot be enabled at the same time.",
             compat_keys.join("' and '")
         )));
     }
@@ -86,7 +88,11 @@ mod tests {
     #[case::iceberg_without_compat_version(
         "iceberg",
         0,
-        Some("must be enabled, with the property set to \"true\" and the table feature supported")
+        Some(
+            "'iceberg'. One of delta.enableIcebergCompatV2 or delta.enableIcebergCompatV3 must be \
+             set to \"true\" to enable iceberg uniform format, and the protocol must support its \
+             table feature."
+        )
     )]
     #[case::both_compat_versions(
         "iceberg",
