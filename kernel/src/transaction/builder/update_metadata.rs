@@ -50,14 +50,11 @@ pub(super) fn prepare_update_table_metadata(
     has_schema_changes: bool,
 ) -> Result<PreparedUpdateTableMetadata> {
     let mut configuration = requested.configuration().clone();
-    validate_transitions(read_config, &configuration, has_schema_changes)?;
+    let enables_column_mapping =
+        validate_transitions(read_config, &configuration, has_schema_changes)?;
 
     let mut schema = requested.parse_schema()?;
     let mut schema_changed = false;
-    let new_mode = get_column_mapping_mode_from_properties(&configuration)?;
-    let enables_column_mapping =
-        get_column_mapping_mode_from_properties(read_config.metadata().configuration())?
-            != new_mode;
     let configured_max_id =
         TableProperties::from(configuration.iter()).column_mapping_max_column_id;
     let mut max_id = configured_max_id.unwrap_or(0);
@@ -130,12 +127,16 @@ pub(super) fn prepare_update_table_metadata(
 
 /// Rejects configuration transitions that Kernel does not support on existing tables: the column
 /// mapping mode may only change from `none` to `name`, and not together with a schema change, and
-/// row tracking and `icebergCompatV3` cannot be enabled or disabled.
+/// row tracking and `icebergCompatV3` cannot be enabled or disabled. Returns `true` when the
+/// column mapping mode changes from `none` to `name`.
+///
+/// Compares property values, not resolved feature state: a transition is a change of the value the
+/// update requests.
 fn validate_transitions(
     read_config: &TableConfiguration,
     new_configuration: &HashMap<String, String>,
     has_schema_changes: bool,
-) -> KernelResult<()> {
+) -> KernelResult<bool> {
     let old_mode = get_column_mapping_mode_from_properties(read_config.metadata().configuration())?;
     let new_mode = get_column_mapping_mode_from_properties(new_configuration)?;
     if old_mode != new_mode {
@@ -154,16 +155,16 @@ fn validate_transitions(
     let new_properties = TableProperties::from(new_configuration.iter());
     // Enabling requires backfilling row ids and row commit versions, and disabling cannot be
     // undone.
-    if (old_properties.enable_row_tracking == Some(true))
-        != (new_properties.enable_row_tracking == Some(true))
+    if old_properties.enable_row_tracking.unwrap_or(false)
+        != new_properties.enable_row_tracking.unwrap_or(false)
     {
         return Err(KernelError::unsupported(
             "Row tracking support cannot be changed once the table is created.",
         ));
     }
     match (
-        old_properties.enable_iceberg_compat_v3 == Some(true),
-        new_properties.enable_iceberg_compat_v3 == Some(true),
+        old_properties.enable_iceberg_compat_v3.unwrap_or(false),
+        new_properties.enable_iceberg_compat_v3.unwrap_or(false),
     ) {
         (false, true) => Err(KernelError::unsupported(format!(
             "Cannot enable {ENABLE_ICEBERG_COMPAT_V3} on an existing table. Enablement is only \
@@ -172,7 +173,7 @@ fn validate_transitions(
         (true, false) => Err(KernelError::unsupported(format!(
             "Disabling {ENABLE_ICEBERG_COMPAT_V3} on an existing table is not allowed."
         ))),
-        _ => Ok(()),
+        _ => Ok(old_mode != new_mode),
     }
 }
 
