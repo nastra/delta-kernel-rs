@@ -276,9 +276,16 @@ mod tests {
             (DataType::file_type(), TableFeature::FileTypePreview)
         )]
         added: (DataType, TableFeature),
-        #[values("table-without-dv-small", "kernel_created")] table: &str,
+        #[values(
+            checked_in_table_without_dv_small as fn() -> TableConfiguration,
+            kernel_created_table_with_dv_and_append_only
+        )]
+        read_config: fn() -> TableConfiguration,
     ) {
-        assert_schema_change_derives_type_feature_and_retains_existing_features(added, table);
+        assert_schema_change_derives_type_feature_and_retains_existing_features(
+            added,
+            read_config(),
+        );
     }
 
     /// Legacy writer version 5 implies `checkConstraints`, which Kernel writes only with
@@ -295,7 +302,7 @@ mod tests {
     ) {
         assert_schema_change_derives_type_feature_and_retains_existing_features(
             added,
-            "cdf-column-mapping-name-mode",
+            checked_in_table("cdf-column-mapping-name-mode"),
         );
     }
 
@@ -462,23 +469,30 @@ mod tests {
         )])
     }
 
+    fn checked_in_table(name: &str) -> TableConfiguration {
+        let (_engine, snapshot, _tempdir) = load_test_table(name).unwrap();
+        snapshot.table_configuration().clone()
+    }
+
+    fn checked_in_table_without_dv_small() -> TableConfiguration {
+        checked_in_table("table-without-dv-small")
+    }
+
+    fn kernel_created_table_with_dv_and_append_only() -> TableConfiguration {
+        create_test_table(
+            test_schema_flat(),
+            &[
+                (ENABLE_DELETION_VECTORS, "true"),
+                ("delta.appendOnly", "true"),
+            ],
+        )
+    }
+
     fn assert_schema_change_derives_type_feature_and_retains_existing_features(
         added: (DataType, TableFeature),
-        table: &str,
+        read_config: TableConfiguration,
     ) {
         let (data_type, feature) = added;
-        let read_config = if table == "kernel_created" {
-            create_test_table(
-                test_schema_flat(),
-                &[
-                    (ENABLE_DELETION_VECTORS, "true"),
-                    ("delta.appendOnly", "true"),
-                ],
-            )
-        } else {
-            let (_engine, snapshot, _tempdir) = load_test_table(table).unwrap();
-            snapshot.table_configuration().clone()
-        };
         assert!(!read_config.is_feature_supported(&feature));
         let retained: Vec<_> = TableFeature::iter()
             .filter(|feature| read_config.is_feature_supported(feature))
