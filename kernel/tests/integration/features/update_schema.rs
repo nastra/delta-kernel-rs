@@ -840,6 +840,15 @@ async fn incremental_schema_changes_keep_clustering_and_stats_columns(
             .reader()
             .get_physical_clustering_columns(engine.as_ref())?
     );
+    assert_eq!(
+        committed
+            .table_configuration()
+            .metadata()
+            .configuration()
+            .get("delta.dataSkippingStatsColumns")
+            .map(String::as_str),
+        Some("id,address.city")
+    );
     Ok(())
 }
 
