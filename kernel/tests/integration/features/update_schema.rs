@@ -1506,6 +1506,42 @@ async fn updated_schema_seeds_new_column_ids_from_max_column_id(
     Ok(())
 }
 
+#[rstest]
+#[case::missing_property(None, Err("delta.columnMapping.maxColumnId is not set"))]
+#[case::unparsable_property(Some("-5"), Err("delta.columnMapping.maxColumnId is not set"))]
+// A stale property below the schema's largest id is raised although no field is added.
+#[case::stale_property(Some("1"), Ok(2))]
+#[tokio::test]
+async fn updated_schema_without_new_fields_requires_max_column_id(
+    #[case] max_column_id_property: Option<&str>,
+    #[case] expected: Result<i64, &str>,
+    #[values(true, false)] drop: bool,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let configuration: Vec<_> = max_column_id_property
+        .map(|id| ("delta.columnMapping.maxColumnId", id))
+        .into_iter()
+        .collect();
+    let table_url = write_column_mapping_table(&table_path, &[], &configuration, &[]).await?;
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let schema = snapshot.schema();
+    let updated = if drop {
+        with_fields([field(&schema, "a")])
+    } else {
+        with_fields(map_field(&schema, "b", |b| b.with_name("c")))
+    };
+    let expected_id = match expected {
+        Ok(id) => id,
+        Err(message) => {
+            assert_update_rejected(&snapshot, engine.as_ref(), updated, message);
+            return Ok(());
+        }
+    };
+    let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
+    assert_eq!(max_column_id(&committed), expected_id);
+    Ok(())
+}
+
 /// A table whose `arr` array elements, `sv` map values, and `sk` map keys are `struct<a, b>`.
 fn struct_container_schema() -> SchemaRef {
     let inner = || {

@@ -54,6 +54,9 @@ pub(crate) fn evolve_metadata_to_schema(
         table_config.table_properties().column_mapping_max_column_id,
         &current_schema,
     )?;
+    // Unlike incremental operations, a replacement can drop fields. The property is then the only
+    // record of their ids, so a table without it is rejected even if no field is added.
+    column_ids.max_id_mut()?;
 
     // Dropping every column would leave a table that can no longer be scanned, and re-added columns
     // get fresh identities, so the data would be lost.
