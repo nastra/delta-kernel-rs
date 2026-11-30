@@ -3,8 +3,7 @@
 //! [`prepare_update_table_metadata`] takes the requested metadata of an update (the read
 //! snapshot's metadata with the schema and property changes applied), derives the protocol
 //! features that the final schema requires, validates the transition from the read snapshot, and
-//! validates the final table configuration. It mirrors the update path of Delta Kernel Java's
-//! `TransactionMetadataFactory`.
+//! validates the final table configuration.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,10 +43,10 @@ pub(super) struct PreparedUpdateTableMetadata {
 ///
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
 /// applied. The result retains every protocol feature of `read_config` and adds the features the
-/// final schema requires (`timestampNtz`, `variantType`, `collations`, `fileType-preview`), using
-/// the same rules as CREATE TABLE. The protocol changes only when a feature is added.
+/// final schema requires, using the same rules as CREATE TABLE, plus `columnMapping` when name
+/// mode is enabled. The protocol changes only when a feature is added.
 ///
-/// Transitions from `read_config` follow Java Kernel:
+/// Supported transitions from `read_config`:
 /// - The column mapping mode may only change from `none` to `name`, and not together with a schema
 ///   change. Enabling `name` assigns ids to the existing fields and uses their current names as
 ///   physical names, since the existing data files were written with those names.
@@ -115,8 +114,8 @@ pub(super) fn prepare_update_table_metadata(
     })
 }
 
-/// Reads a boolean table property the way Java's `TableConfig` does (`Boolean.parseBoolean`), so
-/// that a value such as `TRUE` cannot slip past the transition checks.
+/// Reads a boolean table property case-insensitively, as other Delta implementations do, so that a
+/// value such as `TRUE` cannot slip past the transition checks.
 fn is_property_true(configuration: &HashMap<String, String>, key: &str) -> bool {
     configuration
         .get(key)
@@ -161,8 +160,6 @@ fn validate_transitions(
     has_schema_changes: bool,
 ) -> KernelResult<()> {
     let old_configuration = read_config.metadata().configuration();
-    // Java: `ColumnMapping.verifyColumnMappingChange` and, for schema evolution,
-    // `TransactionMetadataFactory.validateMetadataChangeAndApplyTypeWidening`.
     let old_mode = get_column_mapping_mode_from_properties(old_configuration)?;
     let new_mode = get_column_mapping_mode_from_properties(new_configuration)?;
     if old_mode != new_mode {
@@ -177,8 +174,8 @@ fn validate_transitions(
             ));
         }
     }
-    // Java: `RowTracking.throwIfRowTrackingToggled`. Enabling requires backfilling row ids and row
-    // commit versions, and disabling cannot be undone.
+    // Enabling requires backfilling row ids and row commit versions, and disabling cannot be
+    // undone.
     if is_property_true(old_configuration, ENABLE_ROW_TRACKING)
         != is_property_true(new_configuration, ENABLE_ROW_TRACKING)
     {
@@ -186,7 +183,6 @@ fn validate_transitions(
             "Row tracking support cannot be changed once the table is created.",
         ));
     }
-    // Java: `IcebergCompatV3MetadataValidatorAndUpdater.validateIcebergCompatV3Change`.
     match (
         is_property_true(old_configuration, ENABLE_ICEBERG_COMPAT_V3),
         is_property_true(new_configuration, ENABLE_ICEBERG_COMPAT_V3),
@@ -202,12 +198,9 @@ fn validate_transitions(
     }
 }
 
-/// Validates the configuration an update commits. Java runs the equivalent checks on the effective
-/// metadata and protocol of every update.
+/// Validates the configuration an update commits.
 fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
-    // Java: `TableFeatures.validateKernelCanWriteToTable`.
     table_config.ensure_write_supported()?;
-    // Java: `performIcebergCompatUpgradesAndValidation`.
     for validator in [&V2_VALIDATOR, &V3_VALIDATOR] {
         validate_iceberg_compat_if_needed(
             table_config,
@@ -225,8 +218,7 @@ fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()>
 
 /// Requires exactly one of `icebergCompatV2` and `icebergCompatV3` to be enabled when
 /// `delta.universalFormat.enabledFormats` contains `iceberg`, and at most one whenever the property
-/// is set, and rejects values other than `iceberg` and `hudi`. Mirrors Java's
-/// `IcebergUniversalFormatMetadataValidatorAndUpdater.validate`.
+/// is set, and rejects values other than `iceberg` and `hudi`.
 fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelResult<()> {
     let Some(value) = configuration.get(UNIVERSAL_FORMAT_ENABLED_FORMATS) else {
         return Ok(());
@@ -270,9 +262,7 @@ fn validate_universal_format(configuration: &HashMap<String, String>) -> KernelR
 
 /// Requires materialized row-tracking column names when row tracking is enabled, and rejects
 /// configured names that equal a top-level logical or physical column name, whether or not row
-/// tracking is enabled. Mirrors Java's
-/// `MaterializedRowTrackingColumn.validateRowTrackingConfigsNotMissing` and
-/// `MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema`.
+/// tracking is enabled.
 fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> KernelResult<()> {
     let configuration = table_config.metadata().configuration();
     let row_tracking_enabled = is_property_true(configuration, ENABLE_ROW_TRACKING);
@@ -290,8 +280,8 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
             }
             continue;
         };
-        // Java's `ColumnMapping.getPhysicalName` reads a physical-name annotation whenever it is
-        // present, including one left over on a table with column mapping disabled.
+        // Other writers resolve a physical-name annotation whenever it is present, including one
+        // left over on a table with column mapping disabled.
         let conflicts = |field: &StructField| {
             let annotated =
                 match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
@@ -315,8 +305,9 @@ fn validate_row_tracking_column_names(table_config: &TableConfiguration) -> Kern
 /// retaining every feature the protocol already supports, including features implied by legacy
 /// versions.
 ///
-/// The result always uses writer version 7. The reader version stays legacy (1 or 2) unless a
-/// reader-writer feature is added, which moves it to version 3 with explicit reader features.
+/// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless a
+/// reader-writer feature is added, which moves it to version 3 with explicit reader features; a
+/// reader version 3 protocol keeps its explicit reader features.
 fn upgrade_protocol(
     table_config: &TableConfiguration,
     new_reader_features: Vec<TableFeature>,

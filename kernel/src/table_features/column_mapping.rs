@@ -476,8 +476,7 @@ const FILE_SUBFIELD_ID_COUNT: i64 = 6;
 
 /// Assigns column-mapping ids and physical names to every field of `schema` and records the new
 /// `delta.columnMapping.maxColumnId` in `configuration`. Each physical name is the field's current
-/// name, as in Java's `ColumnMapping.assignColumnIdAndPhysicalNameToField` with
-/// `isNewTable = false`.
+/// name, since the existing data files were written with those names.
 ///
 /// Column-mapping annotations left over from earlier history are dropped first: with mapping
 /// disabled they do not describe the data files, which were written with the field names.
@@ -519,11 +518,9 @@ pub(crate) fn assign_column_mapping_to_existing_fields(
 }
 
 /// Assigns `delta.columnMapping.nested.ids` to the array and map slots of a column-mapped `schema`
-/// that have none, as Java's `ColumnMapping.rewriteFieldIdsForIceberg` does. Records the new
-/// `delta.columnMapping.maxColumnId` in `configuration` when ids are assigned or when the
-/// configured value is lower than the largest id in `schema`, as Java's
-/// `ColumnMapping.assignColumnIdAndPhysicalName` does. Returns `schema` itself when every slot
-/// already has an id.
+/// that have none. Writes `delta.columnMapping.maxColumnId` to `configuration` whenever it is
+/// missing or lower than the largest id in use, including when no slot needed an id. Returns
+/// `schema` itself when every slot already has an id.
 pub(crate) fn assign_iceberg_compat_nested_ids(
     schema: &SchemaRef,
     configuration: &mut HashMap<String, String>,
