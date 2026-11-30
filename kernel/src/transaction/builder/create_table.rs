@@ -21,10 +21,7 @@ use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::collation_utils::schema_has_collations;
-use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::validation::validate_schema;
-use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{
     DataType, SchemaRef, StructType, normalize_column_names_to_schema_casing,
     schema_contains_non_null_fields,
@@ -33,10 +30,11 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
     SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
+    add_schema_required_features,
     assign_column_mapping_metadata, auto_enable_property_driven_features,
     ensure_domain_metadata_dependency, find_max_column_id_in_schema,
     get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
+    strip_stray_column_mapping_metadata,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
@@ -376,43 +374,6 @@ fn apply_data_layout(
                 clustering_columns: None,
                 partition_columns: Some(normalized),
             })
-        }
-    }
-}
-
-/// Adds to `reader_features` and `writer_features` the features that the data types and annotations
-/// anywhere in `schema` (nested structs, arrays, and maps included) require: `variantType`,
-/// `fileType-preview`, `timestampNtz`, and `collations`. CREATE TABLE and updates of existing tables
-/// share this detector so both derive the same features from a schema.
-///
-/// The stable `fileType` feature is deliberately not written: the protocol change is still only
-/// proposed, and a stable feature name is permanent once it is in a table's protocol.
-///
-/// `invariants` is not derived here: only CREATE TABLE enables it, for non-null columns (see
-/// `maybe_enable_invariants`).
-pub(super) fn add_schema_required_features(
-    schema: &SchemaRef,
-    reader_features: &mut Vec<TableFeature>,
-    writer_features: &mut Vec<TableFeature>,
-) {
-    let required = [
-        (
-            schema_contains_variant_type(schema),
-            TableFeature::VariantType,
-        ),
-        (
-            schema_contains_file_type(schema),
-            TableFeature::FileTypePreview,
-        ),
-        (
-            schema_contains_timestamp_ntz(schema),
-            TableFeature::TimestampWithoutTimezone,
-        ),
-        (schema_has_collations(schema), TableFeature::Collations),
-    ];
-    for (is_required, feature) in required {
-        if is_required {
-            add_feature_to_lists(feature, reader_features, writer_features);
         }
     }
 }

@@ -35,6 +35,9 @@ pub(crate) use timestamp_ntz::{
 use crate::actions::Protocol;
 use crate::expressions::Scalar;
 use crate::schema::derive_macro_utils::ToDataType;
+use crate::schema::collation_utils::schema_has_collations;
+use crate::schema::file_utils::schema_contains_file_type;
+use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{DataType, Schema, schema_has_invariants};
 use crate::table_properties::TableProperties;
 use crate::utils::require;
@@ -1060,6 +1063,41 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
             .cloned()
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Adds to `reader_features` and `writer_features` the features that the data types and annotations
+/// anywhere in `schema` (nested structs, arrays, and maps included) require: `variantType`,
+/// `fileType-preview`, `timestampNtz`, and `collations`.
+///
+/// The stable `fileType` feature is deliberately not written: the protocol change is still only
+/// proposed, and a stable feature name is permanent once it is in a table's protocol.
+///
+/// `invariants` is not derived here: CREATE TABLE enables it separately for non-null columns.
+pub(crate) fn add_schema_required_features(
+    schema: &Schema,
+    reader_features: &mut Vec<TableFeature>,
+    writer_features: &mut Vec<TableFeature>,
+) {
+    let required = [
+        (
+            schema_contains_variant_type(schema),
+            TableFeature::VariantType,
+        ),
+        (
+            schema_contains_file_type(schema),
+            TableFeature::FileTypePreview,
+        ),
+        (
+            schema_contains_timestamp_ntz(schema),
+            TableFeature::TimestampWithoutTimezone,
+        ),
+        (schema_has_collations(schema), TableFeature::Collations),
+    ];
+    for (is_required, feature) in required {
+        if is_required {
+            add_feature_to_lists(feature, reader_features, writer_features);
+        }
     }
 }
 

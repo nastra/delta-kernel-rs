@@ -8,14 +8,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::create_table::add_schema_required_features;
 use crate::actions::{Metadata, Protocol};
 use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, LEGACY_READER_FEATURES,
     LEGACY_WRITER_FEATURES, TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
-    TableFeature, V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists,
+    TableFeature, V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
     extract_enabled_reader_features, get_column_mapping_mode_from_properties,
