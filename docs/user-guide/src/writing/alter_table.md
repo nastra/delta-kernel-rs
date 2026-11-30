@@ -1,8 +1,9 @@
 # Altering a table
 
-To change an existing Delta table's schema, table properties, or clustering columns, you configure an existing-table
-transaction and commit it. A standalone ALTER commit updates metadata without rewriting data files.
-The same builder also supports schema evolution and property updates alongside a write.
+To change an existing Delta table's schema, table properties, or clustering columns, you configure
+an existing-table transaction and commit it. A standalone ALTER commit updates metadata without
+rewriting data files. The same builder also supports schema evolution, property updates, and
+clustering changes alongside a write.
 
 Before reading this page, make sure you understand
 [Creating a Table](./create_table.md) and
@@ -11,7 +12,7 @@ Before reading this page, make sure you understand
 ## ALTER TABLE versus schema evolution
 
 Use **ALTER TABLE** for a standalone, metadata-only change. For example, you can add a nullable
-column or set table properties without writing or removing data files.
+column, set table properties, or change clustering columns without writing or removing data files.
 `UpdateTableOperation::AlterTable` records `ALTER TABLE` as the operation.
 
 Use **SCHEMA EVOLUTION** to change the schema while writing or rewriting data files in the same
@@ -24,13 +25,14 @@ Pass it explicitly when you construct the builder. The table shows typical workf
 | Transaction Component | ALTER TABLE | SCHEMA EVOLUTION |
 |--------|------------------------|---------------------------------|
 | Operation | `UpdateTableOperation::AlterTable` | The data operation, such as `UpdateTableOperation::Write` |
-| Schema or property changes | At least one required | Optional, queued alongside the data operation |
+| Schema, property, or clustering changes | At least one required | Optional, queued alongside the data operation |
 | Data-file changes | None staged | Staged on the built transaction |
 | `data_change` constructor argument | `false` | `true` if records change; `false` otherwise |
 
-Both workflows use `UpdateTableTransactionBuilder`. You queue schema operations and property updates
-before `build()`; Kernel validates and applies them during `build()`. For schema evolution, you
-stage data-file changes on the returned `Transaction`, whose `WriteState` uses the evolved schema.
+Both workflows use `UpdateTableTransactionBuilder`. You queue schema operations, property updates,
+and clustering changes before `build()`; Kernel validates and applies them during `build()`. For
+schema evolution, you stage data-file changes on the returned `Transaction`, whose `WriteState` uses
+the evolved schema.
 
 `ALTER TABLE` requires `dataChange = false`. Kernel checks this at `build()` and retains a defensive
 check at `commit()`. Commit validation also rejects staged file additions, removals, and
@@ -138,8 +140,8 @@ let result = snapshot
 ```
 
 Building an `UpdateTableOperation::AlterTable` transaction without a schema operation, property
-update, or clustering change returns an error. The unified builder performs this check at runtime because other
-operations may combine schema evolution with data-file actions.
+update, or clustering change returns an error. The unified builder performs this check at runtime
+because other operations may combine schema evolution with data-file actions.
 
 ## Setting table properties
 
@@ -213,12 +215,13 @@ let result = snapshot
     .commit(&engine)?;
 ```
 
-An empty list clears the clustering columns. Calling the method on an unclustered table, even with an
-empty list, enables clustering: Kernel adds the `clustering` and `domainMetadata` table features and the
-commit includes a Protocol action (a legacy protocol is upgraded to table features). Features are never
-removed. This follows Delta Kernel Java; Spark's `ALTER TABLE ... CLUSTER BY NONE` leaves an unclustered
-table unchanged. Partitioned tables cannot be clustered. See the
-[`with_clustering_columns` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html)
+An empty list clears the clustering columns. Calling the method on an unclustered table, even with
+an empty list, enables clustering. If the protocol lacks the `clustering` and `domainMetadata` table
+features, Kernel adds them and the commit includes a Protocol action (a legacy protocol is upgraded
+to table features). Features are never removed. Unlike Spark's `ALTER TABLE ... CLUSTER BY NONE`,
+which leaves an unclustered table unchanged, an empty list here still enables clustering.
+Partitioned tables cannot be clustered. See the
+[`with_clustering_columns` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html#method.with_clustering_columns)
 for validation rules.
 
 ## What's next

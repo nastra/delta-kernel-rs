@@ -156,8 +156,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Blind appends add new files without depending on existing table state. Commit validation
     /// requires staged Add metadata and rejects staged Remove metadata or deletion-vector batches.
-    /// Blind append is also invalid for `ALTER TABLE`, schema changes, property changes, or
-    /// `dataChange = false`.
+    /// Blind append is also invalid for `ALTER TABLE`, schema changes, property changes,
+    /// clustering changes, or `dataChange = false`.
     pub fn with_blind_append(mut self) -> Self {
         self.local_state.is_blind_append = true;
         self
@@ -292,8 +292,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// call, the transaction keeps the current clustering columns. Repeated calls replace earlier
     /// ones.
     ///
-    /// Only future writes are clustered by the new columns; existing files are left as is. Every
-    /// column must already exist in the resulting schema.
+    /// Existing files are not rewritten or checked for statistics on the new columns; files
+    /// written from this transaction on collect statistics for them.
     ///
     /// [`build`](Self::build) rejects partitioned tables, blind appends, columns that do not
     /// resolve, duplicate columns, and columns whose type does not support min/max statistics.
@@ -394,13 +394,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append cannot include property changes",
             ));
         }
-        if self.local_state.is_blind_append && self.local_state.clustering_columns.is_some() {
-            return Err(KernelError::invalid_transaction_state(
-                "blind append cannot include clustering changes",
-            ));
-        }
-        // Java rejects any clustering request on a partitioned table, including an empty list.
+        // Any clustering request, including an empty list, is rejected on a blind append or a
+        // partitioned table.
         if self.local_state.clustering_columns.is_some() {
+            if self.local_state.is_blind_append {
+                return Err(KernelError::invalid_transaction_state(
+                    "blind append cannot include clustering changes",
+                ));
+            }
             let partition_columns = self
                 .local_state
                 .snapshot

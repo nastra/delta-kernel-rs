@@ -297,8 +297,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // Whether to emit a Protocol action. True for CREATE TABLE and for updates that add table
     // features.
     should_emit_protocol: bool,
-    // Whether to emit a Metadata action. True for CREATE TABLE and transactions with staged
-    // schema or property changes, false otherwise.
+    // Whether to emit a Metadata action. True for CREATE TABLE, staged schema or property
+    // changes, and updates whose preparation rewrites the metadata; false otherwise.
     should_emit_metadata: bool,
     committer: Box<dyn Committer>,
     operation: CommitOperation,

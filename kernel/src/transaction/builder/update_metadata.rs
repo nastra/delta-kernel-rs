@@ -2,9 +2,9 @@
 //!
 //! [`prepare_update_table_metadata`] takes the requested metadata of an update (the read
 //! snapshot's metadata with the schema and property changes applied), derives the protocol
-//! features that the final schema requires, validates the transition from the read snapshot, and
-//! validates the final table configuration. It mirrors the update path of Delta Kernel Java's
-//! `TransactionMetadataFactory`.
+//! features that the final schema and a clustering request require, validates the transition from
+//! the read snapshot, and validates the final table configuration. It mirrors the update path of
+//! Delta Kernel Java's `TransactionMetadataFactory`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
