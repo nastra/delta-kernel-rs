@@ -300,25 +300,26 @@ pub enum ColumnMetadataKey {
     TypeChanges,
 }
 
-/// How a schema change treats a field-metadata key on fields it keeps or adds.
+/// The kind of a field-metadata key, which decides how a schema change may treat it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldMetadataKeyKind {
     /// The column-mapping ID and physical name that identify a field.
-    Identity,
-    /// IDs derived from the field's identity: Parquet field IDs and nested column-mapping IDs.
-    /// A retained field always keeps its current values, and a new field must not carry them.
+    ColumnMappingIdentity,
+    /// IDs derived from the field's column-mapping identity: Parquet field IDs and nested
+    /// column-mapping IDs. A retained field always keeps its current values.
     DerivedId,
     /// State Kernel records for an existing field: type-change history and the internal-column
-    /// marker. A new field must not carry it, and an existing field cannot change it.
+    /// marker.
     KernelState,
-    /// Other metadata that the protocol or Kernel interprets. An existing field cannot change it.
+    /// Other metadata that the protocol or Kernel interprets.
     Protocol,
     /// Metadata that only the user interprets, such as comments.
     User,
 }
 
 impl FieldMetadataKeyKind {
-    /// Classifies the field-metadata key `key`.
+    /// Classifies a field-metadata key. Any `parquet.field.*` key is a derived ID, and an
+    /// unrecognized `delta.*` key is protocol metadata.
     pub(crate) fn of(key: &str) -> Self {
         if key.starts_with("parquet.field.") {
             return Self::DerivedId;
@@ -326,7 +327,7 @@ impl FieldMetadataKeyKind {
         match key.parse::<ColumnMetadataKey>() {
             Ok(
                 ColumnMetadataKey::ColumnMappingId | ColumnMetadataKey::ColumnMappingPhysicalName,
-            ) => Self::Identity,
+            ) => Self::ColumnMappingIdentity,
             Ok(ColumnMetadataKey::ColumnMappingNestedIds) => Self::DerivedId,
             Ok(ColumnMetadataKey::TypeChanges | ColumnMetadataKey::InternalColumn) => {
                 Self::KernelState
@@ -335,6 +336,21 @@ impl FieldMetadataKeyKind {
             Err(_) if key.starts_with("delta.") => Self::Protocol,
             Err(_) => Self::User,
         }
+    }
+
+    /// Whether the key is the field's column-mapping identity or an ID derived from it.
+    pub(crate) fn is_field_identity(self) -> bool {
+        matches!(self, Self::ColumnMappingIdentity | Self::DerivedId)
+    }
+
+    /// Whether a field that a schema change adds must not carry the key.
+    pub(crate) fn is_forbidden_on_new_field(self) -> bool {
+        matches!(self, Self::DerivedId | Self::KernelState)
+    }
+
+    /// Whether a schema change must not change the key's value on an existing field.
+    pub(crate) fn is_immutable_on_existing_field(self) -> bool {
+        matches!(self, Self::KernelState | Self::Protocol)
     }
 }
 
@@ -3241,8 +3257,14 @@ mod tests {
     };
 
     #[rstest]
-    #[case::column_mapping_id("delta.columnMapping.id", FieldMetadataKeyKind::Identity)]
-    #[case::physical_name("delta.columnMapping.physicalName", FieldMetadataKeyKind::Identity)]
+    #[case::column_mapping_id(
+        "delta.columnMapping.id",
+        FieldMetadataKeyKind::ColumnMappingIdentity
+    )]
+    #[case::physical_name(
+        "delta.columnMapping.physicalName",
+        FieldMetadataKeyKind::ColumnMappingIdentity
+    )]
     #[case::nested_ids("delta.columnMapping.nested.ids", FieldMetadataKeyKind::DerivedId)]
     #[case::parquet_field_id("parquet.field.id", FieldMetadataKeyKind::DerivedId)]
     #[case::parquet_nested_ids("parquet.field.nested.ids", FieldMetadataKeyKind::DerivedId)]

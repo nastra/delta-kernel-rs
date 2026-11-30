@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    ColumnMetadataKey, ColumnName, DataType, MetadataKey, MetadataValue, StructField, StructType,
+    ColumnMetadataKey, ColumnName, DataType, FieldMetadataKeyKind, MetadataKey, MetadataValue,
+    StructField, StructType,
 };
 use crate::expressions::joined_column_name;
 
@@ -55,7 +56,7 @@ pub(crate) enum FieldChangeType {
     NullabilityTightened,
     /// Field data type was changed
     TypeChanged,
-    /// Field metadata was changed, excluding column-mapping and Parquet field-id metadata
+    /// Field metadata was changed, excluding column-mapping identity and the IDs derived from it
     MetadataChanged,
     /// The container nullability was loosened
     ContainerNullabilityLoosened,
@@ -468,7 +469,7 @@ fn compute_field_update(
         after.field.data_type(),
     ));
 
-    // Check for metadata changes (excluding column mapping metadata)
+    // Check for metadata changes, excluding column-mapping identity and derived IDs
     if has_metadata_changes(&before.field, &after.field) {
         changes.push(FieldChangeType::MetadataChanged);
     }
@@ -612,26 +613,21 @@ fn classify_data_type_change(before: &DataType, after: &DataType) -> Vec<FieldCh
     }
 }
 
-/// Checks if two fields have different metadata (excluding column mapping metadata)
+/// Checks if two fields have different metadata, excluding column-mapping identity and the IDs
+/// derived from it
 fn has_metadata_changes(before: &StructField, after: &StructField) -> bool {
     // Instead of returning a HashMap of references, we'll compare directly
     let before_filtered: HashMap<MetadataKey, MetadataValue> = before
         .metadata
         .iter()
-        .filter(|(key, _)| {
-            !key.as_str().starts_with("delta.columnMapping")
-                && !key.as_str().starts_with("parquet.field")
-        })
+        .filter(|(key, _)| !FieldMetadataKeyKind::of(key.as_str()).is_field_identity())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
     let after_filtered: HashMap<MetadataKey, MetadataValue> = after
         .metadata
         .iter()
-        .filter(|(key, _)| {
-            !key.as_str().starts_with("delta.columnMapping")
-                && !key.as_str().starts_with("parquet.field")
-        })
+        .filter(|(key, _)| !FieldMetadataKeyKind::of(key.as_str()).is_field_identity())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 

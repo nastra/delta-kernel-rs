@@ -228,12 +228,10 @@ fn validate_added_field(field: &StructField, path: &ColumnName) -> KernelResult<
                 .is_none(),
             KernelError::schema(format!("Cannot add field {name} with a default value"))
         );
-        let managed_key = nested.metadata.keys().find(|key| {
-            matches!(
-                FieldMetadataKeyKind::of(key.as_str()),
-                FieldMetadataKeyKind::DerivedId | FieldMetadataKeyKind::KernelState
-            )
-        });
+        let managed_key = nested
+            .metadata
+            .keys()
+            .find(|key| FieldMetadataKeyKind::of(key.as_str()).is_forbidden_on_new_field());
         if let Some(key) = managed_key {
             return Err(KernelError::schema(format!(
                 "Cannot add field {name} with Kernel-managed metadata '{key}'"
@@ -298,12 +296,7 @@ fn validate_metadata_change(update: &FieldUpdate) -> KernelResult<()> {
         .keys()
         .chain(after.keys())
         .filter(|key| before.get(*key) != after.get(*key))
-        .find(|key| {
-            matches!(
-                FieldMetadataKeyKind::of(key.as_str()),
-                FieldMetadataKeyKind::KernelState | FieldMetadataKeyKind::Protocol
-            )
-        });
+        .find(|key| FieldMetadataKeyKind::of(key.as_str()).is_immutable_on_existing_field());
     match changed_key {
         Some(key) => Err(KernelError::schema(format!(
             "Cannot change metadata '{key}' of existing field '{}'",
