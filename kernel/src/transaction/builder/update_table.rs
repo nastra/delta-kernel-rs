@@ -77,9 +77,7 @@ pub type UpdateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<U
 pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
-    schema_changes: Option<Vec<SchemaOperation>>,
-    /// The complete schema from `with_updated_schema`.
-    replacement_schema: Option<SchemaRef>,
+    schema_change: Option<SchemaChange>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
     /// call; later calls override earlier values for the same canonical key at build.
@@ -87,6 +85,26 @@ pub struct UpdateTableBuilderState {
     properties_removed: HashSet<String>,
     domain_metadata_removals: Vec<String>,
     is_blind_append: bool,
+}
+
+/// The schema change a builder requests. A builder holds at most one form.
+enum SchemaChange {
+    /// Incremental operations, applied in call order.
+    Operations(Vec<SchemaOperation>),
+    /// The complete schema from `with_updated_schema`.
+    Replace(SchemaRef),
+    /// Both forms were requested; `build` rejects this.
+    Conflicting,
+}
+
+impl std::fmt::Debug for SchemaChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operations(operations) => write!(f, "Operations({})", operations.len()),
+            Self::Replace(_) => f.write_str("Replace"),
+            Self::Conflicting => f.write_str("Conflicting"),
+        }
+    }
 }
 
 impl UpdateTableBuilderState {
@@ -100,18 +118,37 @@ impl UpdateTableBuilderState {
     }
 
     fn has_schema_changes(&self) -> bool {
-        self.schema_changes.is_some() || self.replacement_schema.is_some()
+        self.schema_change.is_some()
     }
 
     fn push_schema_operations(&mut self, operations: impl IntoIterator<Item = SchemaOperation>) {
-        self.schema_changes
-            .get_or_insert_with(Vec::new)
-            .extend(operations);
+        match &mut self.schema_change {
+            None => {
+                self.schema_change =
+                    Some(SchemaChange::Operations(operations.into_iter().collect()))
+            }
+            Some(SchemaChange::Operations(queued)) => queued.extend(operations),
+            Some(SchemaChange::Replace(_) | SchemaChange::Conflicting) => {
+                self.schema_change = Some(SchemaChange::Conflicting)
+            }
+        }
+    }
+
+    fn replace_schema(&mut self, schema: SchemaRef) {
+        self.schema_change = match self.schema_change {
+            None | Some(SchemaChange::Replace(_)) => Some(SchemaChange::Replace(schema)),
+            Some(SchemaChange::Operations(_) | SchemaChange::Conflicting) => {
+                Some(SchemaChange::Conflicting)
+            }
+        };
     }
 
     #[cfg(test)]
     fn schema_operations(&self) -> Option<&[SchemaOperation]> {
-        self.schema_changes.as_deref()
+        match &self.schema_change {
+            Some(SchemaChange::Operations(operations)) => Some(operations),
+            _ => None,
+        }
     }
 }
 
@@ -120,14 +157,7 @@ impl<MODE: ExecutionMode> std::fmt::Debug for TransactionBuilder<UpdateTable, MO
         f.debug_struct("UpdateTableTransactionBuilder")
             .field("snapshot_version", &self.local_state.snapshot.version())
             .field("operation", &self.local_state.operation)
-            .field(
-                "schema_change_count",
-                &self.local_state.schema_changes.as_ref().map_or(0, Vec::len),
-            )
-            .field(
-                "has_replacement_schema",
-                &self.local_state.replacement_schema.is_some(),
-            )
+            .field("schema_change", &self.local_state.schema_change)
             .field(
                 "properties_added_count",
                 &self
@@ -157,8 +187,7 @@ impl TransactionBuilder<UpdateTable> {
             local_state: UpdateTableBuilderState {
                 snapshot,
                 operation,
-                schema_changes: None,
-                replacement_schema: None,
+                schema_change: None,
                 properties_added: Vec::new(),
                 properties_removed: HashSet::new(),
                 domain_metadata_removals: Vec::new(),
@@ -330,7 +359,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// [`add_column`](Self::add_column), [`add_column_at`](Self::add_column_at), or
     /// [`set_nullable`](Self::set_nullable) in the same transaction.
     pub fn with_updated_schema(mut self, schema: SchemaRef) -> Self {
-        self.local_state.replacement_schema = Some(schema);
+        self.local_state.replace_schema(schema);
         self
     }
 
@@ -422,13 +451,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         }
         // Incremental operations would have to be resolved against either the snapshot schema or
         // the replacement schema, so the two forms are kept exclusive.
-        if self.local_state.schema_changes.is_some()
-            && self.local_state.replacement_schema.is_some()
-        {
-            return Err(KernelError::invalid_transaction_state(
-                "with_updated_schema cannot be combined with incremental schema operations in \
-                 one transaction",
-            ));
+        if matches!(
+            self.local_state.schema_change,
+            Some(SchemaChange::Conflicting)
+        ) {
+            return Err(conflicting_schema_changes());
         }
         if self.local_state.is_blind_append && self.local_state.has_property_changes() {
             return Err(KernelError::invalid_transaction_state(
@@ -487,8 +514,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let UpdateTableBuilderState {
         snapshot: read_snapshot,
         operation,
-        schema_changes,
-        replacement_schema,
+        schema_change,
         properties_added,
         properties_removed,
         domain_metadata_removals,
@@ -538,11 +564,15 @@ fn try_new_update_table<MODE: ExecutionMode>(
     if has_schema_changes {
         ensure_schema_changes_supported(&effective_table_config)?;
     }
-    // `validate` rejects requests that set both.
-    let metadata = match (schema_changes, replacement_schema) {
-        (Some(changes), _) => evolve_metadata(&effective_table_config, changes)?,
-        (None, Some(schema)) => evolve_metadata_to_schema(&effective_table_config, &schema)?,
-        (None, None) => effective_table_config.metadata().clone(),
+    let metadata = match schema_change {
+        Some(SchemaChange::Operations(operations)) => {
+            evolve_metadata(&effective_table_config, operations)?
+        }
+        Some(SchemaChange::Replace(schema)) => {
+            evolve_metadata_to_schema(&effective_table_config, &schema)?
+        }
+        Some(SchemaChange::Conflicting) => return Err(conflicting_schema_changes().into()),
+        None => effective_table_config.metadata().clone(),
     };
     let properties_added = if properties_added.is_empty() {
         HashMap::new()
@@ -608,6 +638,13 @@ fn try_new_update_table<MODE: ExecutionMode>(
             commit_timestamp,
         )
     })
+}
+
+fn conflicting_schema_changes() -> KernelError {
+    KernelError::invalid_transaction_state(
+        "with_updated_schema cannot be combined with incremental schema operations in one \
+         transaction",
+    )
 }
 
 /// Rejects schema changes on tables whose Iceberg field IDs, column defaults, or generation
@@ -847,7 +884,7 @@ mod tests {
 
         assert!(debug.contains("UpdateTableTransactionBuilder"));
         assert!(debug.contains("operation: Write"));
-        assert!(debug.contains("schema_change_count: 1"));
+        assert!(debug.contains("schema_change: Some(Operations(1))"));
         Ok(())
     }
 
