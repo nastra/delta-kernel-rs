@@ -4609,13 +4609,33 @@ mod tests {
                 ok_or_panic(unsafe {
                     update_table_txn_builder_with_clustering_columns(
                         builder,
-                        &names,
+                        names,
                         engine.shallow_copy(),
                     )
                 })
             }),
             None => builder,
         }
+    }
+
+    /// Opens an engine handle and snapshot handle for `table_url` and starts
+    /// [`alter_clustering_builder_via_ffi`] on them.
+    fn open_alter_clustering_via_ffi(
+        store: Arc<DynObjectStore>,
+        table_url: &Url,
+        test_engine: &dyn delta_kernel::Engine,
+        columns: Option<Vec<Vec<&str>>>,
+    ) -> delta_kernel::Result<(
+        Handle<SharedExternEngine>,
+        Handle<SharedSnapshot>,
+        Handle<ExclusiveUpdateTableTransactionBuilder>,
+    )> {
+        let engine = engine_handle_for_store(store);
+        let snapshot: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
+            .build(test_engine)?
+            .into();
+        let builder = alter_clustering_builder_via_ffi(&snapshot, &engine, columns);
+        Ok((engine, snapshot, builder))
     }
 
     /// Commits [`alter_clustering_builder_via_ffi`] and returns the reloaded snapshot.
@@ -4625,11 +4645,8 @@ mod tests {
         test_engine: &dyn delta_kernel::Engine,
         columns: Option<Vec<Vec<&str>>>,
     ) -> delta_kernel::Result<delta_kernel::SnapshotRef> {
-        let engine = engine_handle_for_store(store);
-        let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
-            .build(test_engine)?
-            .into();
-        let builder = alter_clustering_builder_via_ffi(&snapshot_handle, &engine, columns);
+        let (engine, snapshot_handle, builder) =
+            open_alter_clustering_via_ffi(store, table_url, test_engine, columns)?;
         let txn =
             ok_or_panic(unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) });
         let committed = ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });
@@ -4690,11 +4707,8 @@ mod tests {
             schema_ref! { nullable "id": INTEGER },
             &test_engine,
         )?;
-        let engine = engine_handle_for_store(store);
-        let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
-            .build(&test_engine)?
-            .into();
-        let builder = alter_clustering_builder_via_ffi(&snapshot_handle, &engine, None);
+        let (engine, snapshot_handle, builder) =
+            open_alter_clustering_via_ffi(store, &table_url, &test_engine, None)?;
 
         let invalid_bytes = [0xff];
         let segment = [KernelStringSlice {
@@ -4722,7 +4736,7 @@ mod tests {
         let result = unsafe {
             update_table_txn_builder_with_clustering_columns(
                 builder,
-                &columns,
+                columns,
                 engine.shallow_copy(),
             )
         };
@@ -4745,15 +4759,12 @@ mod tests {
             schema_ref! { nullable "id": INTEGER },
             &test_engine,
         )?;
-        let engine = engine_handle_for_store(store);
-        let snapshot_handle: Handle<SharedSnapshot> = Snapshot::builder_for(table_url.clone())
-            .build(&test_engine)?
-            .into();
-        let builder = alter_clustering_builder_via_ffi(
-            &snapshot_handle,
-            &engine,
+        let (engine, snapshot_handle, builder) = open_alter_clustering_via_ffi(
+            store,
+            &table_url,
+            &test_engine,
             Some(vec![vec!["missing"]]),
-        );
+        )?;
 
         let result = unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) };
         assert_extern_result_error_contains(result, FFIKernelError::GenericError, "not found");

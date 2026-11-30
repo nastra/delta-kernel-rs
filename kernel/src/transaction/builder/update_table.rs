@@ -1476,7 +1476,7 @@ mod tests {
         assert!(matches!(
             &error,
             Error::Kernel(KernelError::InvalidTransactionState(message))
-            if message.contains("blind append")
+            if message == "blind append cannot include clustering changes"
         ));
         Ok(())
     }

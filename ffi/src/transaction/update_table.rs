@@ -420,7 +420,7 @@ pub unsafe extern "C" fn update_table_txn_builder_with_table_properties_removed(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn update_table_txn_builder_with_clustering_columns(
     builder: Handle<ExclusiveUpdateTableTransactionBuilder>,
-    columns: &FfiColumnNameArray,
+    columns: FfiColumnNameArray,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };

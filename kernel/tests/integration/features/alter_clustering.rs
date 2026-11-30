@@ -427,10 +427,8 @@ async fn clustering_columns_resolve_against_schema_changes_in_same_transaction(
         .reader()
         .get_clustering_column_infos(engine.as_ref())?
         .expect("table is clustered");
-    assert_eq!(
-        logical_keys(&snapshot, engine.as_ref())?,
-        vec![column_name!("country"), column_name!("id")]
-    );
+    let logical: Vec<_> = infos.iter().map(|info| info.logical_column.clone()).collect();
+    assert_eq!(logical, vec![column_name!("country"), column_name!("id")]);
     // Writes in the same transaction collect statistics for the new clustering columns.
     for info in &infos {
         assert!(physical_columns.contains(&info.physical_column));
