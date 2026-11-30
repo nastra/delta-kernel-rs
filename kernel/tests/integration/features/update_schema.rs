@@ -9,6 +9,7 @@ use delta_kernel::arrow::json::ReaderBuilder;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Predicate, col, column_name, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
@@ -26,8 +27,8 @@ use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
-    add_commit, assert_result_error_with_message, read_scan, test_table_setup, test_table_setup_mt,
-    write_batch_to_table,
+    add_commit, assert_batches_sorted_eq, assert_result_error_with_message, read_scan, sort_lines,
+    test_table_setup, test_table_setup_mt, write_batch_to_table,
 };
 use url::Url;
 
@@ -342,6 +343,80 @@ async fn updated_schema_changes_nested_fields_preserving_identity() -> delta_ker
 }
 
 /// Decodes `rows` (one JSON object per line) into a batch with the table's Arrow schema.
+#[rstest]
+#[tokio::test]
+async fn updated_schema_in_a_data_write_applies_to_the_written_files(
+    #[values("name", "id")] cm_mode: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create(
+        &table_path,
+        engine.as_ref(),
+        flat_schema(),
+        &[("delta.columnMapping.mode", cm_mode)],
+        None,
+    )?;
+    let old_rows = batch_from_json(
+        &snapshot,
+        r#"{"id": 1, "name": "a", "zip": "z1"}
+        {"id": 2, "name": "b", "zip": "z2"}"#,
+    );
+    let snapshot =
+        write_batch_to_table(&snapshot, engine.as_ref(), old_rows, HashMap::new()).await?;
+    let old_schema = snapshot.schema();
+    let updated = with_fields([
+        field(&old_schema, "id"),
+        field(&old_schema, "name").with_name("full_name"),
+        StructField::nullable("country", DataType::STRING),
+    ]);
+
+    let mut txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_updated_schema(Arc::new(updated))
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let write_context = txn.write_state()?.write_context_builder().build()?;
+    let arrow_schema: ArrowSchema = write_context
+        .logical_data_schema()
+        .as_ref()
+        .try_into_arrow()
+        .map_err(KernelError::from)?;
+    let new_rows = RecordBatch::try_new(
+        Arc::new(arrow_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![3])),
+            Arc::new(StringArray::from(vec!["c"])),
+            Arc::new(StringArray::from(vec!["US"])),
+        ],
+    )
+    .map_err(KernelError::from)?;
+    txn.add_files(
+        engine
+            .write_parquet(&ArrowEngineData::new(new_rows), &write_context)
+            .await?,
+    );
+    let committed = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+
+    let schema = committed.schema();
+    let names: Vec<_> = schema.fields().map(StructField::name).collect();
+    assert_eq!(names, ["id", "full_name", "country"]);
+    assert_same_identity(&field(&old_schema, "name"), &field(&schema, "full_name"));
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let batches = read_scan(&reloaded.scan_builder().build()?, engine.clone())?;
+    let mut expected = vec![
+        "+----+-----------+---------+",
+        "| id | full_name | country |",
+        "+----+-----------+---------+",
+        "| 1  | a         |         |",
+        "| 2  | b         |         |",
+        "| 3  | c         | US      |",
+        "+----+-----------+---------+",
+    ];
+    sort_lines!(expected);
+    assert_batches_sorted_eq!(expected, &batches);
+    Ok(())
+}
+
 fn batch_from_json(snapshot: &Snapshot, rows: &str) -> RecordBatch {
     let schema: ArrowSchema = snapshot.schema().as_ref().try_into_arrow().unwrap();
     ReaderBuilder::new(Arc::new(schema))
