@@ -808,49 +808,6 @@ async fn add_column_failures(
     Ok(())
 }
 
-#[rstest]
-#[case::timestamp_ntz(DataType::TIMESTAMP_NTZ, TableFeature::TimestampWithoutTimezone)]
-#[case::variant(DataType::unshredded_variant(), TableFeature::VariantType)]
-#[tokio::test]
-async fn add_column_upgrades_protocol_for_type_feature(
-    #[case] data_type: DataType,
-    #[case] feature: TableFeature,
-) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
-    let read_config = snapshot.table_configuration();
-    assert!(!read_config.is_feature_supported(&feature));
-    let retained: Vec<_> = read_config
-        .protocol()
-        .writer_features()
-        .unwrap_or_default()
-        .to_vec();
-
-    snapshot
-        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .add_column(StructField::nullable("added", data_type.clone()))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
-        .unwrap_committed();
-
-    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    assert_eq!(
-        read_actions_from_commit(reloaded.table_root(), 1, "protocol")?.len(),
-        1
-    );
-    let config = reloaded.table_configuration();
-    assert!(config.is_feature_supported(&feature));
-    for retained_feature in &retained {
-        assert!(config.is_feature_supported(retained_feature));
-    }
-    assert_eq!(
-        reloaded.schema().field("added").unwrap().data_type(),
-        &data_type
-    );
-    Ok(())
-}
-
 /// What a test writes after an ALTER TABLE commit, before it reloads the table.
 #[derive(Clone, Copy, Debug)]
 enum PostCommit {
@@ -873,35 +830,69 @@ impl PostCommit {
     }
 }
 
-/// The post-commit snapshot, a checkpoint or checksum written from it, and a reload must all carry
-/// the upgraded protocol, while time travel to the version before the upgrade must not.
+/// Adding a column whose type needs a feature the protocol lacks commits a Protocol action with the
+/// feature and every existing one. The post-commit snapshot, a checkpoint or checksum written from
+/// it, a reload, and an incremental update from version 0 all carry the upgraded protocol, while
+/// time travel to version 0 does not.
 #[rstest]
+#[case::timestamp_ntz(DataType::TIMESTAMP_NTZ, TableFeature::TimestampWithoutTimezone)]
+#[case::variant(DataType::unshredded_variant(), TableFeature::VariantType)]
+#[case::file(DataType::file_type(), TableFeature::FileTypePreview)]
+#[case::timestamp_ntz_in_struct(
+    StructType::try_new([StructField::nullable("ts", DataType::TIMESTAMP_NTZ)]).unwrap().into(),
+    TableFeature::TimestampWithoutTimezone
+)]
+#[case::variant_in_array(
+    ArrayType::new(DataType::unshredded_variant(), true).into(),
+    TableFeature::VariantType
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_travel(
+async fn add_column_upgrades_protocol_for_type_feature(
+    #[case] data_type: DataType,
+    #[case] feature: TableFeature,
     #[values(PostCommit::Commit, PostCommit::Checkpoint, PostCommit::Checksum)] then: PostCommit,
 ) -> delta_kernel::Result<()> {
-    let feature = TableFeature::TimestampWithoutTimezone;
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let read_config = snapshot.table_configuration();
+    assert!(!read_config.is_feature_supported(&feature));
+    let retained: Vec<_> = read_config
+        .protocol()
+        .writer_features()
+        .unwrap_or_default()
+        .to_vec();
 
     let post_commit = snapshot
+        .clone()
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .add_column(StructField::nullable("added", DataType::TIMESTAMP_NTZ))
+        .add_column(StructField::nullable("added", data_type.clone()))
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    assert!(
-        post_commit
-            .table_configuration()
-            .is_feature_supported(&feature)
-    );
     let post_commit = then.apply(post_commit, engine.as_ref())?;
+    assert_eq!(
+        read_actions_from_commit(post_commit.table_root(), 1, "protocol")?.len(),
+        1
+    );
 
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let incremental = Snapshot::builder_from(snapshot).build(engine.as_ref())?;
+    for loaded in [&reloaded, &incremental] {
+        assert_eq!(loaded.version(), 1);
+        assert_eq!(
+            loaded.table_configuration().protocol(),
+            post_commit.table_configuration().protocol()
+        );
+    }
+    let config = reloaded.table_configuration();
+    assert!(config.is_feature_supported(&feature));
+    for retained_feature in &retained {
+        assert!(config.is_feature_supported(retained_feature));
+    }
     assert_eq!(
-        reloaded.table_configuration().protocol(),
-        post_commit.table_configuration().protocol()
+        reloaded.schema().field("added").unwrap().data_type(),
+        &data_type
     );
     let original = Snapshot::builder_for(&table_path)
         .at_version(0)
