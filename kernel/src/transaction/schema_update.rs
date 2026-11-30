@@ -420,6 +420,12 @@ fn validate_field_update(update: &FieldUpdate) -> KernelResult<()> {
                 )));
             }
             FieldChangeType::MetadataChanged => validate_metadata_change(update)?,
+            FieldChangeType::Moved { from } => {
+                return Err(KernelError::schema(format!(
+                    "Cannot move field from '{from}' to '{path}': fields cannot move to a \
+                     different parent"
+                )));
+            }
         }
     }
     Ok(())

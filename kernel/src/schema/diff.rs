@@ -63,6 +63,9 @@ pub(crate) enum FieldChangeType {
     ContainerNullabilityLoosened,
     /// The container nullability was tightened (breaking change)
     ContainerNullabilityTightened,
+    /// Field moved to a different parent, such as into another struct or from a map key to its
+    /// value. `from` is the path of the field in the original schema.
+    Moved { from: ColumnName },
 }
 
 /// Errors that can occur during schema diffing
@@ -88,14 +91,6 @@ pub(crate) enum SchemaDiffError {
         path: ColumnName,
         before: String,
         after: String,
-    },
-    #[error(
-        "Field with ID {field_id} moved from '{before}' to '{after}'. Fields cannot move to a different parent."
-    )]
-    FieldMoved {
-        field_id: i64,
-        before: ColumnName,
-        after: ColumnName,
     },
 }
 
@@ -277,38 +272,9 @@ fn compute_schema_diff(
 
     // Check for updates in common fields
     let mut updated_fields = Vec::new();
-    for &id in &common_ids {
-        let before_field_with_path = &before_by_id[&id];
-        let after_field_with_path = &after_by_id[&id];
-        if before_field_with_path.parent != after_field_with_path.parent {
-            return Err(SchemaDiffError::FieldMoved {
-                field_id: id,
-                before: before_field_with_path.path.clone(),
-                after: after_field_with_path.path.clone(),
-            });
-        }
-    }
     for id in common_ids {
         let before_field_with_path = &before_by_id[&id];
         let after_field_with_path = &after_by_id[&id];
-
-        // Invariant: A field in common_ids must have existed in both schemas, which means
-        // its parent path must also have existed in both schemas. Therefore, neither an
-        // added nor removed ancestor should be a parent of an updated field.
-        // A common field cannot have an added ancestor: it would have moved into the added
-        // field, which the parent check above rejects.
-        #[cfg(debug_assertions)]
-        {
-            let added_paths: HashSet<ColumnName> =
-                added_fields.iter().map(|f| f.path.clone()).collect();
-            debug_assert!(
-                !has_added_ancestor(&after_field_with_path.path, &added_paths),
-                "Field with ID {} at path '{}' is in common_ids but has an added ancestor.",
-                id,
-                after_field_with_path.path
-            );
-        }
-
         if let Some(field_update) =
             compute_field_update(before_field_with_path, after_field_with_path)?
         {
@@ -336,6 +302,7 @@ fn is_breaking_change_type(change_type: &FieldChangeType) -> bool {
             | FieldChangeType::NullabilityTightened
             | FieldChangeType::ContainerNullabilityTightened
             | FieldChangeType::MetadataChanged
+            | FieldChangeType::Moved { .. }
     )
 }
 
@@ -583,6 +550,12 @@ fn compute_field_update(
     // Check for name change (rename)
     if before.field.name() != after.field.name() {
         changes.push(FieldChangeType::Renamed);
+    }
+
+    if before.parent != after.parent {
+        changes.push(FieldChangeType::Moved {
+            from: before.path.clone(),
+        });
     }
 
     // Check for nullability change - distinguish between tightening and loosening
@@ -1146,24 +1119,34 @@ mod tests {
                 2,
             )),
         },
-        "moved from 'x' to 's.x'"
+        column_name!("x"),
+        column_name!("s.x")
     )]
     #[case::between_map_key_and_value(
         map_with_inner_field_in(true),
         map_with_inner_field_in(false),
-        "moved from 'm.key.x' to 'm.value.x'"
+        column_name!("m.key.x"),
+        column_name!("m.value.x")
     )]
-    fn test_field_moved_to_another_parent_is_rejected(
+    fn test_field_moved_to_another_parent_is_reported(
         #[case] before: StructType,
         #[case] after: StructType,
-        #[case] expected: &str,
+        #[case] from: ColumnName,
+        #[case] to: ColumnName,
     ) {
-        let error = SchemaDiff::new(&before, &after).unwrap_err();
-        assert!(matches!(
-            error,
-            SchemaDiffError::FieldMoved { field_id: 3, .. }
-        ));
-        assert!(error.to_string().contains(expected), "{error}");
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        let moved: Vec<_> = diff
+            .updated_fields
+            .iter()
+            .filter(|update| {
+                update
+                    .change_types
+                    .contains(&FieldChangeType::Moved { from: from.clone() })
+            })
+            .collect();
+        assert_eq!(moved.len(), 1, "{diff:?}");
+        assert_eq!(moved[0].path, to);
+        assert!(diff.has_breaking_changes());
     }
 
     #[test]

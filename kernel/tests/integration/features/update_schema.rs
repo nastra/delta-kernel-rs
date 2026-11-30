@@ -521,7 +521,7 @@ type SchemaEdit = fn(&StructType) -> Vec<StructField>;
         field(s, "name"),
         StructField::nullable("wrapper", StructType::try_new([field(s, "zip")]).unwrap()),
     ],
-    "Fields cannot move to a different parent"
+    "Cannot move field from 'zip' to 'wrapper.zip'"
 )]
 #[case::empty_schema(|_: &StructType| vec![], "must contain at least one column")]
 #[case::metadata_column(
@@ -589,7 +589,7 @@ async fn updated_schema_rejects_moving_a_nested_field_to_another_struct() -> del
         &snapshot,
         engine.as_ref(),
         updated,
-        "moved from 'address.zip' to 'tags.element.zip'",
+        "Cannot move field from 'address.zip' to 'tags.element.zip'",
     );
     Ok(())
 }
