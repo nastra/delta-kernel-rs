@@ -258,8 +258,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
     /// it and every field nested in it must be nullable because existing data files do not
-    /// contain it. Its name must not equal a configured materialized row-tracking column name. On
-    /// column-mapping tables, Kernel assigns or preserves column-mapping IDs and physical names.
+    /// contain it. It must not be a metadata column, and its name must not equal a configured
+    /// materialized row-tracking column name. On column-mapping tables, Kernel assigns or
+    /// preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column(mut self, field: StructField) -> Self {
@@ -312,8 +313,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// [Schema changes](UpdateTableTransactionBuilder#schema-changes).
     /// The schema can be combined with property changes in the same transaction.
     ///
-    /// The table must use column mapping. [`build`](Self::build) rejects any other change,
-    /// including:
+    /// The table must use column mapping and have a valid `delta.columnMapping.maxColumnId`, even
+    /// if no field is added. [`build`](Self::build) rejects any other change, including:
     /// - type changes, nullability tightening, and moves to a different parent;
     /// - new fields that are non-nullable at any depth, or that carry a default value, generation
     ///   or identity metadata, or Kernel-managed metadata;
