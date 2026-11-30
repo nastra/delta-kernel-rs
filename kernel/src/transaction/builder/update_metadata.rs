@@ -46,13 +46,17 @@ pub(super) fn prepare_update_table_metadata(
     has_schema_changes: bool,
 ) -> Result<PreparedUpdateTableMetadata> {
     let mut configuration = requested.configuration().clone();
-    let enables_column_mapping =
-        validate_transitions(read_config, &configuration, has_schema_changes)?;
+    let new_properties = TableProperties::from(configuration.iter());
+    let enables_column_mapping = validate_transitions(
+        read_config,
+        &configuration,
+        &new_properties,
+        has_schema_changes,
+    )?;
 
     let mut schema = requested.parse_schema()?;
     let mut schema_changed = false;
-    let configured_max_id =
-        TableProperties::from(configuration.iter()).column_mapping_max_column_id;
+    let configured_max_id = new_properties.column_mapping_max_column_id;
     let mut max_id = configured_max_id.unwrap_or(0);
     if enables_column_mapping {
         schema = assign_column_mapping_to_existing_fields(&schema, &mut max_id)?;
@@ -131,11 +135,13 @@ pub(super) fn prepare_update_table_metadata(
 fn validate_transitions(
     read_config: &TableConfiguration,
     new_configuration: &HashMap<String, String>,
+    new_properties: &TableProperties,
     has_schema_changes: bool,
 ) -> KernelResult<bool> {
     let old_mode = get_column_mapping_mode_from_properties(read_config.metadata().configuration())?;
     let new_mode = get_column_mapping_mode_from_properties(new_configuration)?;
-    if old_mode != new_mode {
+    let enables_column_mapping = old_mode != new_mode;
+    if enables_column_mapping {
         if (old_mode, new_mode) != (ColumnMappingMode::None, ColumnMappingMode::Name) {
             return Err(KernelError::unsupported(format!(
                 "Changing column mapping mode from '{old_mode}' to '{new_mode}' is not supported"
@@ -148,7 +154,6 @@ fn validate_transitions(
         }
     }
     let old_properties = read_config.table_properties();
-    let new_properties = TableProperties::from(new_configuration.iter());
     // Enabling requires backfilling row ids and row commit versions, and disabling cannot be
     // undone.
     if old_properties.enable_row_tracking.unwrap_or(false)
@@ -162,15 +167,20 @@ fn validate_transitions(
         old_properties.enable_iceberg_compat_v3.unwrap_or(false),
         new_properties.enable_iceberg_compat_v3.unwrap_or(false),
     ) {
-        (false, true) => Err(KernelError::unsupported(format!(
-            "Cannot enable {ENABLE_ICEBERG_COMPAT_V3} on an existing table. Enablement is only \
-             supported upon table creation."
-        ))),
-        (true, false) => Err(KernelError::unsupported(format!(
-            "Disabling {ENABLE_ICEBERG_COMPAT_V3} on an existing table is not allowed."
-        ))),
-        _ => Ok(old_mode != new_mode),
+        (false, true) => {
+            return Err(KernelError::unsupported(format!(
+                "Cannot enable {ENABLE_ICEBERG_COMPAT_V3} on an existing table. Enablement is \
+                 only supported upon table creation."
+            )));
+        }
+        (true, false) => {
+            return Err(KernelError::unsupported(format!(
+                "Disabling {ENABLE_ICEBERG_COMPAT_V3} on an existing table is not allowed."
+            )));
+        }
+        _ => {}
     }
+    Ok(enables_column_mapping)
 }
 
 #[cfg(test)]
