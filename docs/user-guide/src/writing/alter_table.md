@@ -109,19 +109,20 @@ error and no commit is attempted.
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
 | The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. Only the added field itself is checked. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
-| A top-level field name must not equal a configured materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
+| A top-level field's name or physical name must not equal a configured materialized row-tracking column name | Row tracking reserves these names for its hidden columns. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |
 
 When the evolved schema needs a table feature that the protocol lacks, Kernel adds it and the
 commit includes a Protocol action. For example, adding a `TIMESTAMP_NTZ` column adds the
 `timestampNtz` feature. Features the table already supports are kept. Unlike CREATE TABLE, an
-update does not add the `invariants` feature for non-null nested fields. See
+update does not add the `invariants` feature for non-null fields nested in an added column, as
+Java Kernel derives `invariants` only from `delta.invariants` annotations. See
 [`UpdateTableTransactionBuilder`](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html).
 
-Every schema or property change validates the whole resulting table configuration at `build()`,
-so it can fail on existing table state it does not touch. For example, it fails when row tracking
-is enabled without materialized column names, or when an `icebergCompatV2` table's protocol
-supports `deletionVectors`.
+Whenever the transaction commits Metadata, `build()` validates the whole resulting table
+configuration, so a change can fail on existing table state it does not touch. For example, it
+fails when row tracking is enabled without materialized column names, or, for a property update,
+when an `icebergCompatV2` table's protocol supports `deletionVectors`.
 
 > [!NOTE]
 > Kernel rejects schema changes at `build()` when `icebergCompatV2`, `icebergCompatV3`, or

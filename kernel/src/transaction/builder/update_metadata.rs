@@ -30,14 +30,10 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
 /// applied. The result retains every protocol feature of `read_config` and adds the features that
 /// the final schema requires (see [`add_schema_required_features`]), plus `columnMapping` when name
-/// mode is enabled. Non-null fields do not add `invariants`. The protocol changes only when a
-/// feature is added.
+/// mode is enabled. The protocol changes only when a feature is added.
 ///
 /// [`validate_transitions`] rejects unsupported column-mapping, row-tracking and `icebergCompatV3`
-/// changes. Callers cannot reach these checks yet: the update property registry rejects the
-/// column-mapping, row-tracking and IcebergCompat keys before this runs. Enabling `name` mode uses
-/// each field's current name as its physical name, since the existing data files were written with
-/// those names.
+/// changes.
 ///
 /// When `read_config` has IcebergCompat V2 or V3 enabled and is column-mapped (or this update
 /// enables `name` mode), array and map slots without `delta.columnMapping.nested.ids` are assigned

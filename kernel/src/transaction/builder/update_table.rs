@@ -54,7 +54,11 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 ///
 /// When the evolved schema needs a table feature that the protocol lacks, such as `timestampNtz`
 /// for a `TIMESTAMP_NTZ` column, `build()` adds the feature and the transaction also commits a
-/// Protocol action. Every feature the table already supports is kept.
+/// Protocol action. Every feature the table already supports is kept. Unlike CREATE TABLE, an
+/// update does not add the `invariants` feature for non-null fields nested in an added column:
+/// Java Kernel derives `invariants` only from `delta.invariants` column annotations, and deriving
+/// it from nullability would also upgrade the protocol of existing tables on property-only
+/// updates.
 ///
 /// Whenever the transaction emits Metadata, `build()` validates the whole resulting table
 /// configuration, so any schema or property change can fail on existing table state it does not
