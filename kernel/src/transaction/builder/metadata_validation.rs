@@ -4,7 +4,7 @@
 use crate::schema::StructField;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
+    ColumnMappingMode, IcebergCompatValidationContext, V2_VALIDATOR, V3_VALIDATOR,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
@@ -45,11 +45,10 @@ fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<
     else {
         return Ok(());
     };
-    let enabled_compat_count = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
-        .iter()
-        .filter(|feature| table_config.is_feature_enabled(feature))
-        .count();
-    check_universal_format(value, enabled_compat_count)
+    check_universal_format(
+        value,
+        table_config.enabled_iceberg_compat_features().count(),
+    )
 }
 
 fn check_universal_format(value: &str, enabled_compat_count: usize) -> KernelResult<()> {

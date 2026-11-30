@@ -65,14 +65,15 @@ pub(super) fn prepare_update_table_metadata(
         schema = assign_column_mapping_to_existing_fields(&schema, &mut max_id)?;
         schema_changed = true;
     }
-    // Gate on the resolved read configuration, as `apply_schema_changes` does: a property is
-    // ignored when the protocol does not support its feature.
+    // Gate on the resolved read configuration: a property is ignored when the protocol does not
+    // support its feature.
     let column_mapping_active =
         enables_column_mapping || read_config.column_mapping_mode() != ColumnMappingMode::None;
-    let iceberg_compat_active = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
-        .iter()
-        .any(|feature| read_config.is_feature_enabled(feature));
-    let assigns_nested_ids = column_mapping_active && iceberg_compat_active;
+    let assigns_nested_ids = column_mapping_active
+        && read_config
+            .enabled_iceberg_compat_features()
+            .next()
+            .is_some();
     if assigns_nested_ids {
         max_id = max_id.max(find_max_column_id_in_schema(&schema).unwrap_or(0));
         if let Some(with_nested_ids) = assign_missing_nested_ids(&schema, &mut max_id)? {
