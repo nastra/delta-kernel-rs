@@ -13,8 +13,8 @@ use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, FeatureType, IcebergCompatValidationContext, LEGACY_WRITER_FEATURES,
-    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
-    TableFeature, V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, add_schema_required_features,
+    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    V2_VALIDATOR, V3_VALIDATOR, add_feature_to_lists, add_schema_required_features,
     assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
     extract_enabled_reader_features, get_column_mapping_mode_from_properties,
@@ -490,14 +490,20 @@ mod tests {
             expected_reader_features.as_deref()
         );
         let writer_features = protocol.writer_features().unwrap();
-        assert!(writer_features.contains(&expected_added), "{expected_added} not added");
+        assert!(
+            writer_features.contains(&expected_added),
+            "{expected_added} not added"
+        );
         assert!(
             expected_added
                 .alternate_form()
                 .is_none_or(|other| !writer_features.contains(&other))
         );
         for retained in [TableFeature::AppendOnly, TableFeature::Invariants] {
-            assert!(writer_features.contains(&retained), "{retained} was dropped");
+            assert!(
+                writer_features.contains(&retained),
+                "{retained} was dropped"
+            );
         }
         assert!(!writer_features.contains(&TableFeature::ColumnMapping));
     }
@@ -531,11 +537,17 @@ mod tests {
         let created = create_test_table(test_schema_flat(), &[]);
         let protocol = created.protocol();
         let mut writer_features = protocol.writer_features().unwrap().to_vec();
-        writer_features.extend([TableFeature::CollationsPreview, TableFeature::DomainMetadata]);
+        writer_features.extend([
+            TableFeature::CollationsPreview,
+            TableFeature::DomainMetadata,
+        ]);
         let read_config = with_protocol(
             &created,
-            Protocol::try_new_modern(protocol.reader_features().unwrap().to_vec(), writer_features)
-                .unwrap(),
+            Protocol::try_new_modern(
+                protocol.reader_features().unwrap().to_vec(),
+                writer_features,
+            )
+            .unwrap(),
         );
 
         let prepared = add_column(&read_config, collated_string_field()).unwrap();

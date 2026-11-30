@@ -2980,7 +2980,10 @@ mod tests {
         #[case] expected: &str,
     ) {
         let field = map_field_with_nested_ids(nested_ids);
-        assert_result_error_with_message(assign_nested_cm_ids(&schema! { (field) }, &mut 7), expected);
+        assert_result_error_with_message(
+            assign_nested_cm_ids(&schema! { (field) }, &mut 7),
+            expected,
+        );
     }
 
     #[rstest::rstest]

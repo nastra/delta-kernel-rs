@@ -848,7 +848,11 @@ async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_trav
         .build(engine.as_ref(), committer())?
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    assert!(post_commit.table_configuration().is_feature_supported(&feature));
+    assert!(
+        post_commit
+            .table_configuration()
+            .is_feature_supported(&feature)
+    );
     let post_commit = if checkpoint {
         post_commit.checkpoint(engine.as_ref(), None)?.1
     } else {
@@ -863,7 +867,11 @@ async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_trav
     let original = Snapshot::builder_for(&table_path)
         .at_version(0)
         .build(engine.as_ref())?;
-    assert!(!original.table_configuration().is_feature_supported(&feature));
+    assert!(
+        !original
+            .table_configuration()
+            .is_feature_supported(&feature)
+    );
     Ok(())
 }
 
@@ -2319,8 +2327,8 @@ async fn property_only_alter_validates_row_tracking_configuration(
     #[case] expected_error: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("alter_row_tracking_names", None);
-    let schema = serde_json::to_string(&serde_json::to_string(simple_schema().as_ref()).unwrap())
-        .unwrap();
+    let schema =
+        serde_json::to_string(&serde_json::to_string(simple_schema().as_ref()).unwrap()).unwrap();
     // v0 written directly: CREATE TABLE always fills both materialized names.
     let v0 = format!(
         r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}}}}
@@ -2357,10 +2365,7 @@ async fn property_only_alter_on_iceberg_compat_v2_table_keeps_protocol_and_neste
     let schema = Arc::new(StructType::try_new([
         StructField::nullable("id", DataType::INTEGER),
         StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
-        StructField::nullable(
-            "m",
-            MapType::new(DataType::STRING, DataType::INTEGER, true),
-        ),
+        StructField::nullable("m", MapType::new(DataType::STRING, DataType::INTEGER, true)),
     ])?);
     let snapshot = create_table_and_load_snapshot(
         &table_path,
@@ -2384,9 +2389,7 @@ async fn property_only_alter_on_iceberg_compat_v2_table_keeps_protocol_and_neste
     );
     assert_eq!(post_commit.schema(), snapshot.schema());
     assert_eq!(
-        post_commit
-            .table_properties()
-            .column_mapping_max_column_id,
+        post_commit.table_properties().column_mapping_max_column_id,
         snapshot.table_properties().column_mapping_max_column_id
     );
     Ok(())

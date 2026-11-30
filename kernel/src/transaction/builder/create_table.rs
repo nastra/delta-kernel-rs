@@ -30,11 +30,10 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
     SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
-    add_schema_required_features,
-    assign_column_mapping_metadata, auto_enable_property_driven_features,
-    ensure_domain_metadata_dependency, find_max_column_id_in_schema,
-    get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    strip_stray_column_mapping_metadata,
+    add_schema_required_features, assign_column_mapping_metadata,
+    auto_enable_property_driven_features, ensure_domain_metadata_dependency,
+    find_max_column_id_in_schema, get_any_level_column_physical_name,
+    get_column_mapping_mode_from_properties, strip_stray_column_mapping_metadata,
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
