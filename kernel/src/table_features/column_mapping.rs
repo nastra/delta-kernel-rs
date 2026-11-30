@@ -847,6 +847,7 @@ fn nested_slot_id(
                 ColumnMetadataKey::ColumnMappingNestedIds.as_ref()
             ))
         })?;
+        validate_column_mapping_id(id)?;
         *max_id = (*max_id).max(id);
         return Ok(id);
     }
@@ -2969,21 +2970,31 @@ mod tests {
     #[rstest::rstest]
     #[case::not_an_object(serde_json::json!([7]), "must be a JSON object")]
     #[case::non_integer_slot_id(serde_json::json!({ "m.key": "7" }), "must be an integer")]
+    #[case::negative_slot_id(serde_json::json!({ "m.key": -3 }), "Invalid column mapping id -3")]
+    #[case::slot_id_above_protocol_cap(
+        serde_json::json!({ "m.key": 3_000_000_000_i64 }),
+        "Invalid column mapping id 3000000000"
+    )]
     fn assign_nested_cm_ids_rejects_malformed_recorded_ids(
         #[case] nested_ids: serde_json::Value,
         #[case] expected: &str,
     ) {
         let field = map_field_with_nested_ids(nested_ids);
-        let error = assign_nested_cm_ids(&schema! { (field) }, &mut 7).unwrap_err();
-        assert!(error.to_string().contains(expected), "{error}");
+        assert_result_error_with_message(assign_nested_cm_ids(&schema! { (field) }, &mut 7), expected);
     }
 
     #[rstest::rstest]
-    #[case::at_protocol_cap(MAX_COLUMN_MAPPING_ID)]
-    #[case::at_i64_max(i64::MAX)]
-    fn assign_nested_cm_ids_rejects_slot_id_overflow(#[case] start_max_id: i64) {
+    #[case::at_protocol_cap(MAX_COLUMN_MAPPING_ID, "exceeds the Delta protocol's 32-bit")]
+    #[case::at_i64_max(i64::MAX, "overflows `i64`")]
+    fn assign_nested_cm_ids_rejects_slot_id_overflow(
+        #[case] start_max_id: i64,
+        #[case] expected: &str,
+    ) {
         let field = map_field_with_nested_ids(serde_json::json!({ "m.key": 2 }));
         let mut max_id = start_max_id;
-        assert!(assign_nested_cm_ids(&schema! { (field) }, &mut max_id).is_err());
+        assert_result_error_with_message(
+            assign_nested_cm_ids(&schema! { (field) }, &mut max_id),
+            expected,
+        );
     }
 }
