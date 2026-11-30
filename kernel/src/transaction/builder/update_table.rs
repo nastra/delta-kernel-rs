@@ -7,8 +7,8 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
-use super::update_metadata::prepare_update_table_metadata;
-use crate::actions::Metadata;
+use super::update_metadata::{UpdateMetadataIntent, prepare_update_table_metadata};
+use crate::actions::{DomainMetadata, Metadata};
 use crate::clustering::{create_clustering_domain_metadata, resolve_physical_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
@@ -403,27 +403,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append cannot include property changes",
             ));
         }
-        // Any clustering request, including an empty list, is rejected on a blind append or a
-        // partitioned table.
-        if self.local_state.clustering_columns.is_some() {
-            if self.local_state.is_blind_append {
-                return Err(KernelError::invalid_transaction_state(
-                    "blind append cannot include clustering changes",
-                ));
-            }
-            let partition_columns = self
-                .local_state
-                .snapshot
-                .table_configuration()
-                .metadata()
-                .partition_columns();
-            if !partition_columns.is_empty() {
-                return Err(KernelError::invalid_transaction_state(format!(
-                    "clustering columns cannot be set on a partitioned table (partition columns: \
-                     [{}])",
-                    partition_columns.join(", ")
-                )));
-            }
+        if self.local_state.is_blind_append && self.local_state.clustering_columns.is_some() {
+            return Err(KernelError::invalid_transaction_state(
+                "blind append cannot include clustering changes",
+            ));
         }
         validate_properties_removed_keys(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
@@ -552,38 +535,35 @@ fn try_new_update_table<MODE: ExecutionMode>(
         )
     };
     let has_property_removes = !properties_removed.is_empty();
-    let should_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
+    let force_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
     let metadata = if has_property_adds || has_property_removes {
         apply_table_property_changes(metadata, properties_added, properties_removed)
     } else {
         metadata
     };
     let (effective_table_config, should_emit_metadata, should_emit_protocol) =
-        if should_emit_metadata || clustering_columns.is_some() {
+        if force_emit_metadata || clustering_columns.is_some() {
             let prepared = prepare_update_table_metadata(
                 &effective_table_config,
                 metadata,
-                has_schema_changes,
-                clustering_columns.is_some(),
+                UpdateMetadataIntent {
+                    has_schema_changes,
+                    force_emit_metadata,
+                    clustering_required: clustering_columns.is_some(),
+                },
             )?;
             (
                 prepared.table_config,
-                should_emit_metadata || prepared.metadata_changed,
+                prepared.should_emit_metadata,
                 prepared.should_emit_protocol,
             )
         } else {
             (effective_table_config, false, false)
         };
-    // Resolve against the final schema; an empty list clears the clustering columns.
     let (physical_clustering_columns, system_domain_metadata_additions) = match clustering_columns {
         Some(columns) => {
-            let physical_columns = resolve_physical_clustering_columns(
-                effective_table_config.logical_schema_ref(),
-                &columns,
-                effective_table_config.column_mapping_mode(),
-            )?;
-            let domain_metadata = create_clustering_domain_metadata(&physical_columns);
-            (Some(physical_columns), vec![domain_metadata])
+            let change = plan_clustering_change(&effective_table_config, &columns)?;
+            (Some(change.physical_columns), vec![change.domain_metadata])
         }
         // No clustering change: keep the snapshot's columns (None if unclustered).
         None => (
@@ -610,6 +590,39 @@ fn try_new_update_table<MODE: ExecutionMode>(
             span,
             commit_timestamp,
         )
+    })
+}
+
+/// The clustering columns and `delta.clustering` domain an update commits.
+struct ClusteringChange {
+    physical_columns: Vec<ColumnName>,
+    domain_metadata: DomainMetadata,
+}
+
+/// Plans a requested clustering change against `final_config`, the prepared configuration.
+///
+/// Rejects partitioned tables, then resolves `requested` against the final schema and column
+/// mapping mode. An empty list clears the clustering columns.
+fn plan_clustering_change(
+    final_config: &TableConfiguration,
+    requested: &[ColumnName],
+) -> KernelResult<ClusteringChange> {
+    let partition_columns = final_config.metadata().partition_columns();
+    if !partition_columns.is_empty() {
+        return Err(KernelError::invalid_transaction_state(format!(
+            "clustering columns cannot be set on a partitioned table (partition columns: [{}])",
+            partition_columns.join(", ")
+        )));
+    }
+    let physical_columns = resolve_physical_clustering_columns(
+        final_config.logical_schema_ref(),
+        requested,
+        final_config.column_mapping_mode(),
+    )?;
+    let domain_metadata = create_clustering_domain_metadata(&physical_columns);
+    Ok(ClusteringChange {
+        physical_columns,
+        domain_metadata,
     })
 }
 
