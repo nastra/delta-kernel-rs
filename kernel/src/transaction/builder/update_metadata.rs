@@ -44,6 +44,9 @@ pub(super) struct PreparedUpdateTableMetadata {
     pub(super) table_config: TableConfiguration,
     /// `true` if the protocol differs from the read snapshot's protocol.
     pub(super) should_emit_protocol: bool,
+    /// `true` if the metadata differs from the read snapshot's metadata. Preparation can rewrite
+    /// metadata that the update did not change, for example IcebergCompat nested ids.
+    pub(super) metadata_changed: bool,
 }
 
 /// Derives and validates the table configuration for `requested`, the metadata an update commits.
@@ -52,8 +55,7 @@ pub(super) struct PreparedUpdateTableMetadata {
 /// applied. The result retains every protocol feature of `read_config` and adds the features the
 /// final schema requires (`timestampNtz`, `variantType`, `collations`, `fileType-preview`), using
 /// the same rules as CREATE TABLE. If `clustering_required` is set, it also adds `clustering` (and
-/// its `domainMetadata` dependency), as Java's `performProtocolUpgrades` does with
-/// `clusteringRequired`. The protocol changes only when a feature is added.
+/// its `domainMetadata` dependency). The protocol changes only when a feature is added.
 ///
 /// Transitions from `read_config` follow Java Kernel:
 /// - The column mapping mode may only change from `none` to `name`, and not together with a schema
@@ -125,6 +127,7 @@ pub(super) fn prepare_update_table_metadata(
     writer_features.retain(|feature| !is_already_supported(read_config, feature));
     let should_emit_protocol = !writer_features.is_empty();
     let metadata = requested.with_configuration(configuration);
+    let metadata_changed = metadata != *read_config.metadata();
     let table_config = if should_emit_protocol {
         TableConfiguration::try_new(
             metadata,
@@ -139,6 +142,7 @@ pub(super) fn prepare_update_table_metadata(
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
+        metadata_changed,
     })
 }
 
@@ -551,7 +555,8 @@ mod tests {
 
     /// Enabling column mapping with clustering required upgrades the protocol in one pass, and
     /// clustering columns resolve to the physical names that enabling `name` assigns: the current
-    /// names. The public property setters do not accept `delta.columnMapping.mode` yet.
+    /// names. Calls the preparation directly because the property setters reject
+    /// `delta.columnMapping.mode`.
     #[rstest]
     fn enabling_column_mapping_with_clustering_required(
         #[values(DataLayout::None, DataLayout::clustered(["id"]))] layout: DataLayout,
@@ -1062,6 +1067,34 @@ mod tests {
                 .table_properties()
                 .column_mapping_max_column_id,
             Some(max_id)
+        );
+    }
+
+    /// A clustering-only update reports the metadata rewrite that preparation makes, here the
+    /// stale max column id, so the caller commits a Metadata action only in that case.
+    #[rstest]
+    fn clustering_only_update_reports_metadata_rewrite(#[values(false, true)] stale: bool) {
+        let created = iceberg_compat_v2_table();
+        let read_config = if stale {
+            TableConfiguration::try_new(
+                with_configuration(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, Some("1"))]),
+                created.protocol().clone(),
+                created.table_root().clone(),
+                created.version(),
+            )
+            .unwrap()
+        } else {
+            created
+        };
+        let requested = read_config.metadata().clone();
+
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, true).unwrap();
+
+        assert_eq!(prepared.metadata_changed, stale);
+        assert!(
+            prepared
+                .table_config
+                .is_feature_supported(&TableFeature::ClusteredTable)
         );
     }
 
