@@ -14,7 +14,7 @@ use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructT
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnIdAllocator, ColumnMappingMode, TableFeature, schema_has_column_mapping_metadata,
-    strip_stray_column_mapping_metadata,
+    strip_stray_column_mapping_metadata, validate_max_column_id,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, for_each_column_field_in, transform_output_type};
@@ -164,8 +164,12 @@ pub(crate) fn apply_schema_operations(
 ) -> KernelResult<SchemaEvolutionResult> {
     // Only column-mapping tables assign IDs. The property is still validated on other tables,
     // where an out-of-range value indicates a non-conforming writer.
-    let column_ids = ColumnIdAllocator::try_new(current_max_column_id, &schema)?;
-    let mut column_ids = (column_mapping_mode != ColumnMappingMode::None).then_some(column_ids);
+    let mut column_ids = if column_mapping_mode == ColumnMappingMode::None {
+        validate_max_column_id(current_max_column_id)?;
+        None
+    } else {
+        Some(ColumnIdAllocator::try_new(current_max_column_id, &schema)?)
+    };
 
     for op in operations {
         let mut root = DataType::from(schema);

@@ -76,13 +76,7 @@ impl ColumnIdAllocator {
     /// value is reported by [`Self::assign`], when a new field first needs an ID, or by
     /// [`Self::require_configured`].
     pub(crate) fn try_new(configured: Option<i64>, schema: &StructType) -> KernelResult<Self> {
-        if let Some(configured) = configured {
-            validate_column_mapping_id(configured).map_err(|e| {
-                KernelError::invalid_protocol(format!(
-                    "Table property `delta.columnMapping.maxColumnId`: {e}"
-                ))
-            })?;
-        }
+        validate_max_column_id(configured)?;
         Ok(Self {
             configured,
             max_id: configured.map(|configured| {
@@ -108,6 +102,19 @@ impl ColumnIdAllocator {
         let (configured, max_id) = (self.configured?, self.max_id?);
         (max_id > configured).then_some(max_id)
     }
+}
+
+/// Rejects a `delta.columnMapping.maxColumnId` value outside the protocol's 32-bit non-negative
+/// range. A missing value is accepted.
+pub(crate) fn validate_max_column_id(configured: Option<i64>) -> KernelResult<()> {
+    let Some(configured) = configured else {
+        return Ok(());
+    };
+    validate_column_mapping_id(configured).map_err(|e| {
+        KernelError::invalid_protocol(format!(
+            "Table property `delta.columnMapping.maxColumnId`: {e}"
+        ))
+    })
 }
 
 fn missing_max_column_id() -> KernelError {
