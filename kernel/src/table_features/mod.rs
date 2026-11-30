@@ -34,8 +34,8 @@ pub(crate) use timestamp_ntz::{
 
 use crate::actions::Protocol;
 use crate::expressions::Scalar;
-use crate::schema::derive_macro_utils::ToDataType;
 use crate::schema::collation_utils::schema_has_collations;
+use crate::schema::derive_macro_utils::ToDataType;
 use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{DataType, Schema, schema_has_invariants};

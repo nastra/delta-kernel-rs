@@ -58,8 +58,7 @@ pub(crate) const TUNE_FILE_SIZES_FOR_REWRITES: &str = "delta.tuneFileSizesForRew
 pub(crate) const CHECKPOINT_POLICY: &str = "delta.checkpointPolicy";
 pub(crate) const ENABLE_ROW_TRACKING: &str = "delta.enableRowTracking";
 /// Universal formats (UniForm) the table is converted to, as a comma-separated list.
-pub(crate) const UNIVERSAL_FORMAT_ENABLED_FORMATS: &str =
-    "delta.universalFormat.enabledFormats";
+pub(crate) const UNIVERSAL_FORMAT_ENABLED_FORMATS: &str = "delta.universalFormat.enabledFormats";
 pub(crate) const MATERIALIZED_ROW_ID_COLUMN_NAME: &str =
     "delta.rowTracking.materializedRowIdColumnName";
 pub(crate) const MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME: &str =
