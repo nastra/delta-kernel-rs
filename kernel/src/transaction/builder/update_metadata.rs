@@ -10,11 +10,13 @@ use crate::schema::SchemaRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, TableFeature, add_feature_to_lists, add_schema_required_features,
-    assign_column_mapping_to_existing_fields, assign_iceberg_compat_nested_ids,
+    assign_column_mapping_to_existing_fields, assign_missing_nested_ids,
     check_no_deletion_vectors_support, ensure_domain_metadata_dependency,
-    get_column_mapping_mode_from_properties,
+    find_max_column_id_in_schema, get_column_mapping_mode_from_properties,
 };
-use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V3, TableProperties};
+use crate::table_properties::{
+    COLUMN_MAPPING_MAX_COLUMN_ID, ENABLE_ICEBERG_COMPAT_V3, TableProperties,
+};
 use crate::{KernelError, KernelResult, Result};
 
 /// Table configuration that an update to an existing table commits.
@@ -53,14 +55,18 @@ pub(super) fn prepare_update_table_metadata(
     let mut configuration = requested.configuration().clone();
     validate_transitions(read_config, &configuration, has_schema_changes)?;
 
-    let original_schema: SchemaRef = Arc::new(requested.parse_schema()?);
-    let mut schema = original_schema.clone();
+    let mut schema = requested.parse_schema()?;
+    let mut schema_changed = false;
     let new_mode = get_column_mapping_mode_from_properties(&configuration)?;
     let enables_column_mapping =
         get_column_mapping_mode_from_properties(read_config.metadata().configuration())?
             != new_mode;
+    let configured_max_id =
+        TableProperties::from(configuration.iter()).column_mapping_max_column_id;
+    let mut max_id = configured_max_id.unwrap_or(0);
     if enables_column_mapping {
-        schema = assign_column_mapping_to_existing_fields(&schema, &mut configuration)?;
+        schema = assign_column_mapping_to_existing_fields(&schema, &mut max_id)?;
+        schema_changed = true;
     }
     // Gate on the resolved read configuration, as `apply_schema_changes` does: a property is
     // ignored when the protocol does not support its feature.
@@ -69,13 +75,23 @@ pub(super) fn prepare_update_table_metadata(
     let iceberg_compat_active = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .iter()
         .any(|feature| read_config.is_feature_enabled(feature));
-    if column_mapping_active && iceberg_compat_active {
-        schema = assign_iceberg_compat_nested_ids(&schema, &mut configuration)?;
+    let assigns_nested_ids = column_mapping_active && iceberg_compat_active;
+    if assigns_nested_ids {
+        max_id = max_id.max(find_max_column_id_in_schema(&schema).unwrap_or(0));
+        if let Some(with_nested_ids) = assign_missing_nested_ids(&schema, &mut max_id)? {
+            schema = with_nested_ids;
+            schema_changed = true;
+        }
     }
-    let requested = if Arc::ptr_eq(&schema, &original_schema) {
-        requested
-    } else {
+    // Also repairs a missing or stale `maxColumnId` on an IcebergCompat table.
+    if (enables_column_mapping || assigns_nested_ids) && configured_max_id != Some(max_id) {
+        configuration.insert(COLUMN_MAPPING_MAX_COLUMN_ID.to_string(), max_id.to_string());
+    }
+    let schema: SchemaRef = Arc::new(schema);
+    let requested = if schema_changed {
         requested.with_schema(schema.clone())?
+    } else {
+        requested
     };
 
     let mut reader_features = Vec::new();
@@ -195,11 +211,10 @@ mod tests {
         TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION,
     };
     use crate::table_properties::{
-        COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS,
-        ENABLE_ICEBERG_COMPAT_V2, ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING,
-        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP, IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
-        MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
-        UNIVERSAL_FORMAT_ENABLED_FORMATS,
+        COLUMN_MAPPING_MODE, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V2,
+        ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+        MATERIALIZED_ROW_ID_COLUMN_NAME, UNIVERSAL_FORMAT_ENABLED_FORMATS,
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::schema_evolution::{SchemaOperation, evolve_metadata};
@@ -831,9 +846,12 @@ mod tests {
     fn iceberg_compat_update_with_complete_nested_ids_keeps_schema() {
         let read_config = iceberg_compat_v2_table();
         let schema = read_config.logical_schema();
-        let mut configuration = read_config.metadata().configuration().clone();
-        let assigned = assign_iceberg_compat_nested_ids(&schema, &mut configuration).unwrap();
-        assert!(Arc::ptr_eq(&assigned, &schema));
+        let mut max_id = find_max_column_id_in_schema(&schema).unwrap();
+        assert!(
+            assign_missing_nested_ids(&schema, &mut max_id)
+                .unwrap()
+                .is_none()
+        );
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
         assert_eq!(
