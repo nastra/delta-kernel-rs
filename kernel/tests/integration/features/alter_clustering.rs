@@ -314,7 +314,10 @@ async fn clustering_change_is_read_after_checkpoint_or_crc_and_with_time_travel(
     } else {
         let (result, _) = altered.write_checksum(engine.as_ref())?;
         assert_eq!(result, ChecksumWriteResult::Written);
-        let crc_path = temp_dir.path().join("_delta_log").join(format!("{:020}.crc", 1));
+        let crc_path = temp_dir
+            .path()
+            .join("_delta_log")
+            .join(format!("{:020}.crc", 1));
         assert!(crc_path.exists());
     }
 
@@ -427,7 +430,10 @@ async fn clustering_columns_resolve_against_schema_changes_in_same_transaction(
         .reader()
         .get_clustering_column_infos(engine.as_ref())?
         .expect("table is clustered");
-    let logical: Vec<_> = infos.iter().map(|info| info.logical_column.clone()).collect();
+    let logical: Vec<_> = infos
+        .iter()
+        .map(|info| info.logical_column.clone())
+        .collect();
     assert_eq!(logical, vec![column_name!("country"), column_name!("id")]);
     // Writes in the same transaction collect statistics for the new clustering columns.
     for info in &infos {
