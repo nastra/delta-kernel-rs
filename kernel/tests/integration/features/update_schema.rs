@@ -1393,3 +1393,155 @@ async fn updated_schema_seeds_new_column_ids_from_max_column_id(
     assert_eq!(max_column_id(&committed), expected_id);
     Ok(())
 }
+
+/// A table whose `arr` array elements, `sv` map values, and `sk` map keys are `struct<a, b>`.
+fn struct_container_schema() -> SchemaRef {
+    let inner = || {
+        StructType::try_new([
+            StructField::nullable("a", DataType::STRING),
+            StructField::nullable("b", DataType::STRING),
+        ])
+        .unwrap()
+    };
+    Arc::new(with_fields([
+        StructField::not_null("id", DataType::INTEGER),
+        StructField::nullable("arr", ArrayType::new(inner(), true)),
+        StructField::nullable("sv", MapType::new(DataType::STRING, inner(), true)),
+        StructField::nullable("sk", MapType::new(inner(), DataType::STRING, true)),
+    ]))
+}
+
+/// Returns the column of `container` and the struct it holds in `schema`.
+fn container_struct(schema: &StructType, container: &str) -> (StructField, StructType) {
+    let (column, data_type) = match container {
+        "array_element" => {
+            let column = field(schema, "arr");
+            let DataType::Array(array) = column.data_type() else {
+                panic!("arr is an array");
+            };
+            let element = array.element_type().clone();
+            (column, element)
+        }
+        "map_value" | "map_key" => {
+            let column = field(schema, if container == "map_value" { "sv" } else { "sk" });
+            let DataType::Map(map) = column.data_type() else {
+                panic!("{container} column is a map");
+            };
+            let inner = if container == "map_value" {
+                map.value_type().clone()
+            } else {
+                map.key_type().clone()
+            };
+            (column, inner)
+        }
+        _ => panic!("unknown container {container}"),
+    };
+    let DataType::Struct(inner) = data_type else {
+        panic!("{container} holds structs");
+    };
+    (column, *inner)
+}
+
+/// Returns the fields of `schema` with the struct of `container` replaced by `fields`.
+fn with_container_fields(
+    schema: &StructType,
+    container: &str,
+    fields: Vec<StructField>,
+) -> Vec<StructField> {
+    let (mut column, _) = container_struct(schema, container);
+    let inner = with_fields(fields);
+    column.data_type = match column.data_type() {
+        DataType::Array(array) => ArrayType::new(inner, array.contains_null()).into(),
+        DataType::Map(map) if container == "map_value" => {
+            MapType::new(map.key_type().clone(), inner, map.value_contains_null()).into()
+        }
+        DataType::Map(map) => {
+            MapType::new(inner, map.value_type().clone(), map.value_contains_null()).into()
+        }
+        other => panic!("unexpected container type {other}"),
+    };
+    schema
+        .fields()
+        .map(|f| {
+            if f.name() == column.name() {
+                column.clone()
+            } else {
+                f.clone()
+            }
+        })
+        .collect()
+}
+
+#[rstest]
+#[tokio::test]
+async fn updated_schema_adds_and_drops_fields_inside_retained_containers(
+    #[values("array_element", "map_value", "map_key")] container: &str,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create(
+        &table_path,
+        engine.as_ref(),
+        struct_container_schema(),
+        &[("delta.columnMapping.mode", "name")],
+        None,
+    )?;
+    // JSON map keys are strings, so `sk` is written as null.
+    let batch = batch_from_json(
+        &snapshot,
+        r#"{"id": 1, "arr": [{"a": "x", "b": "y"}], "sv": {"k": {"a": "x", "b": "y"}}, "sk": null}"#,
+    );
+    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let schema = snapshot.schema();
+    let (_, old_inner) = container_struct(&schema, container);
+
+    let non_nullable = with_fields(with_container_fields(
+        &schema,
+        container,
+        vec![
+            field(&old_inner, "a"),
+            StructField::not_null("c", DataType::STRING),
+        ],
+    ));
+    assert_update_rejected(
+        &snapshot,
+        engine.as_ref(),
+        non_nullable,
+        "Cannot add non-nullable field",
+    );
+
+    // Drop `b` and add a nullable `c`.
+    let updated = with_fields(with_container_fields(
+        &schema,
+        container,
+        vec![
+            field(&old_inner, "a"),
+            StructField::nullable("c", DataType::STRING),
+        ],
+    ));
+    let committed = update_schema(&snapshot, engine.as_ref(), updated)?;
+    let (_, new_inner) = container_struct(&committed.schema(), container);
+    assert_same_identity(&field(&old_inner, "a"), &field(&new_inner, "a"));
+    assert!(new_inner.field("b").is_none());
+    let new_id = max_column_id(&snapshot) + 1;
+    assert_eq!(field(&new_inner, "c").column_mapping_id(), Some(new_id));
+    assert_eq!(max_column_id(&committed), new_id);
+
+    // TODO: the Arrow reader fails with "Found unmasked nulls for non-nullable StructArray field"
+    // when it fills a field added to a map-key struct of a file written before the change, with
+    // `add_column_at` as well, so the map-key case stops before the scan.
+    if container == "map_key" {
+        return Ok(());
+    }
+    // The file written before the change still reads through the retained field.
+    let batches = read_scan(&committed.scan_builder().build()?, engine.clone())?;
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 1);
+    let inner = match container {
+        "array_element" => batch.column(1).as_list::<i32>().value(0),
+        _ => batch.column(2).as_map().values().clone(),
+    };
+    let inner = inner.as_struct();
+    assert_eq!(inner.column(0).as_string::<i32>().value(0), "x");
+    assert!(inner.column(1).is_null(0), "the added field is null");
+    Ok(())
+}
