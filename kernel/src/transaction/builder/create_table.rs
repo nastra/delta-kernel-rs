@@ -20,10 +20,7 @@ use crate::actions::{DomainMetadata, Metadata, Protocol};
 use crate::clustering::{create_clustering_domain_metadata, resolve_physical_clustering_columns};
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::collation_utils::schema_has_collations;
-use crate::schema::file_utils::schema_contains_file_type;
 use crate::schema::validation::validate_schema;
-use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{
     DataType, SchemaRef, StructType, normalize_column_names_to_schema_casing,
     schema_contains_non_null_fields,
@@ -32,10 +29,11 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
     SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
+    add_schema_required_features,
     assign_column_mapping_metadata, auto_enable_property_driven_features,
     ensure_domain_metadata_dependency, find_max_column_id_in_schema,
-    get_column_mapping_mode_from_properties, schema_contains_timestamp_ntz,
-    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
+    get_column_mapping_mode_from_properties, strip_stray_column_mapping_metadata,
+    validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     APPEND_ONLY, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY, CHECKPOINT_WRITE_STATS_AS_JSON,
@@ -205,13 +203,13 @@ fn ensure_table_does_not_exist(
 }
 
 /// Result of validating and transforming table properties.
-pub(super) struct ValidatedTableProperties {
+struct ValidatedTableProperties {
     /// Table properties with feature signals removed (to be stored in metadata)
-    pub(super) properties: HashMap<String, String>,
+    properties: HashMap<String, String>,
     /// Reader features extracted from feature signals (for ReaderWriter features)
-    pub(super) reader_features: Vec<TableFeature>,
+    reader_features: Vec<TableFeature>,
     /// Writer features extracted from feature signals (for all features)
-    pub(super) writer_features: Vec<TableFeature>,
+    writer_features: Vec<TableFeature>,
 }
 
 impl ValidatedTableProperties {
@@ -346,68 +344,6 @@ fn apply_data_layout(
                 partition_columns: Some(normalized),
             })
         }
-    }
-}
-
-/// Conditionally adds the `variantType` feature to the protocol when the schema contains Variant
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-pub(super) fn maybe_enable_variant_type(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_contains_variant_type(schema) {
-        add_feature_to_lists(
-            TableFeature::VariantType,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `fileType-preview` feature to the protocol when the schema contains File
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-///
-/// The stable `fileType` feature is deliberately not written: the protocol change is still only
-/// proposed, and a stable feature name is permanent once it is in a table's protocol.
-pub(super) fn maybe_enable_file_type_preview(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_contains_file_type(schema) {
-        add_feature_to_lists(
-            TableFeature::FileTypePreview,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `timestampNtz` feature to the protocol when the schema contains
-/// TimestampNTZ columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-pub(super) fn maybe_enable_timestamp_ntz(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_contains_timestamp_ntz(schema) {
-        add_feature_to_lists(
-            TableFeature::TimestampWithoutTimezone,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Adds the stable collation feature for annotated schemas.
-pub(super) fn maybe_enable_collations(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_has_collations(schema) {
-        add_feature_to_lists(
-            TableFeature::Collations,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
     }
 }
 
@@ -1123,10 +1059,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         )?;
 
         // Schema-driven auto-enablement: detect types or annotations that require a feature
-        maybe_enable_variant_type(&effective_schema, &mut validated);
-        maybe_enable_file_type_preview(&effective_schema, &mut validated);
-        maybe_enable_timestamp_ntz(&effective_schema, &mut validated);
-        maybe_enable_collations(&effective_schema, &mut validated);
+        add_schema_required_features(
+            &effective_schema,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
         maybe_enable_invariants(&effective_schema, &mut validated);
 
         // Property-driven auto-enablement: check enablement properties
@@ -1895,9 +1832,11 @@ mod tests {
             writer_features: vec![],
         };
 
-        maybe_enable_variant_type(&schema, &mut validated);
-        maybe_enable_file_type_preview(&schema, &mut validated);
-        maybe_enable_timestamp_ntz(&schema, &mut validated);
+        add_schema_required_features(
+            &schema,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
 
         for feature in expected_features {
             assert!(

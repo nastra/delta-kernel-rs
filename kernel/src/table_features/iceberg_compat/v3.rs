@@ -72,9 +72,7 @@ fn check_v3_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
 /// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
 /// is outside Iceberg V3's allowed widening list.
 fn iceberg_compat_v3_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
-    if !tc.is_feature_supported(&TableFeature::TypeWidening)
-        && !tc.is_feature_supported(&TableFeature::TypeWideningPreview)
-    {
+    if !tc.is_feature_supported_in_any_form(&TableFeature::TypeWidening) {
         return Ok(());
     }
 

@@ -178,6 +178,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// adds always emit Metadata, including when every value already matches the current
     /// configuration. Data operations skip unchanged values so Metadata is emitted only when at
     /// least one added value actually changes.
+    ///
+    /// When Metadata is emitted, [`build`](Self::build) validates the whole resulting table
+    /// configuration, so a property update can fail on existing table state it does not touch. On
+    /// column-mapped IcebergCompat tables, it also assigns missing nested column-mapping ids and
+    /// updates `delta.columnMapping.maxColumnId`.
     pub fn with_table_properties_added<I, K, V>(mut self, properties: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -241,8 +246,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Adds a nullable top-level column to the table schema.
     ///
     /// The field must not already exist in the schema, using a case-insensitive comparison, and
-    /// must be nullable because existing data files do not contain it. On column-mapping tables,
-    /// Kernel assigns or preserves column-mapping IDs and physical names.
+    /// must be nullable because existing data files do not contain it. Its name must not equal a
+    /// configured materialized row-tracking column name. On column-mapping tables, Kernel assigns
+    /// or preserves column-mapping IDs and physical names.
     ///
     /// Schema changes are applied in call order and validated by [`build`](Self::build).
     pub fn add_column(mut self, field: StructField) -> Self {
@@ -340,6 +346,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Invalid operation intent, including incompatible blind-append, schema, or property intent.
     /// - Invalid clustering columns, or a clustering change on a partitioned table or blind append.
     /// - Unsupported table writes, schema evolution, property updates, or CDF validation failures.
+    /// - A resulting table configuration that Kernel cannot write, including when only properties
+    ///   change: for example, row tracking enabled without materialized column names, invalid
+    ///   UniForm settings, or `icebergCompatV2` with `deletionVectors` supported.
     /// - Conflicting application ids or domain metadata, or reserved or unsupported domains.
     /// - Connector commit information that does not contain exactly one row.
     ///
@@ -638,8 +647,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    let (metadata, _schema) = evolve_metadata(table_config, changes)?;
-    Ok(metadata)
+    evolve_metadata(table_config, changes).map_err(Into::into)
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.
