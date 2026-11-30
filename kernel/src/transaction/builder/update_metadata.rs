@@ -31,10 +31,9 @@ pub(super) struct PreparedUpdateTableMetadata {
 ///
 /// `requested` is the read snapshot's metadata with the schema and property changes of the update
 /// applied. The result retains every protocol feature of `read_config` and adds the features that
-/// the data types and annotations of the final schema require (the schema-driven features CREATE
-/// TABLE also derives), plus `columnMapping` when name mode is enabled. Unlike CREATE TABLE, an
-/// update does not add `invariants` for non-null fields. The protocol changes only when a feature
-/// is added.
+/// the data types and annotations of the final schema require (see
+/// [`add_schema_required_features`]), plus `columnMapping` when name mode is enabled. Non-null
+/// fields do not add `invariants`. The protocol changes only when a feature is added.
 ///
 /// Supported transitions from `read_config`:
 /// - The column mapping mode may only change from `none` to `name`, and not together with a schema
@@ -165,8 +164,9 @@ fn validate_transitions(
 /// rejection of `deletionVectors` support on `icebergCompatV2` tables.
 fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()> {
     validate_metadata_for_write(table_config)?;
-    // The final protocol retains every read-protocol feature, so this also rejects deletion
-    // vectors that only the read protocol supports.
+    // Not part of `validate_metadata_for_write`: CREATE TABLE still accepts inactive deletion
+    // vectors (#3225). The final protocol retains every read-protocol feature, so this also
+    // rejects deletion vectors that only the read protocol supports.
     check_no_deletion_vectors_support(table_config)?;
     Ok(())
 }

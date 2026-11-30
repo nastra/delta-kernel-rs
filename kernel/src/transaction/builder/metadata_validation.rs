@@ -35,8 +35,7 @@ pub(super) fn validate_metadata_for_write(table_config: &TableConfiguration) -> 
     Ok(())
 }
 
-/// Reads a boolean table property case-insensitively, so that a value such as `TRUE` cannot slip
-/// past the transition checks.
+/// Reads a boolean table property case-insensitively (`TRUE` counts as enabled).
 pub(super) fn is_property_true(configuration: &HashMap<String, String>, key: &str) -> bool {
     configuration
         .get(key)

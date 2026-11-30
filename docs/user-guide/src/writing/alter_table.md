@@ -101,8 +101,8 @@ commit. See [Check constraints](./check_constraints.md) for the acknowledgement.
 
 ## Validation rules
 
-`add_column()` checks the new field at `build()` time. If any rule is violated,
-`build()` returns an error and no commit is attempted.
+`build()` checks each added field against these rules and validates the whole resulting table
+configuration. If any check fails, `build()` returns an error and no commit is attempted.
 
 | Rule | Why |
 |------|-----|

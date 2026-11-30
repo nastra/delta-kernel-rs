@@ -1180,9 +1180,10 @@ impl TableConfiguration {
     /// retaining every feature the protocol already supports, including features implied by legacy
     /// versions.
     ///
-    /// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless a
-    /// reader-writer feature is added, which moves it to version 3 with explicit reader features; a
-    /// reader version 3 protocol keeps its explicit reader features.
+    /// The result always uses writer version 7. A legacy reader version (1 or 2) is kept unless
+    /// `new_reader_features` is non-empty, which moves it to version 3 with explicit reader
+    /// features; a reader version 3 protocol keeps its explicit reader features. The new features
+    /// must not already be supported.
     pub(crate) fn protocol_with_features_added(
         &self,
         new_reader_features: Vec<TableFeature>,
