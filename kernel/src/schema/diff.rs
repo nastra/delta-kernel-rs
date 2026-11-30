@@ -112,8 +112,8 @@ impl SchemaDiff {
         self.added_fields.len() + self.removed_fields.len() + self.updated_fields.len()
     }
 
-    /// Returns true if there are any breaking changes (removed fields, type changes, or tightened
-    /// nullability)
+    /// Returns true if there are any breaking changes: non-nullable additions, type changes,
+    /// tightened nullability, metadata changes, or moves to a different parent.
     #[cfg(test)]
     pub(crate) fn has_breaking_changes(&self) -> bool {
         compute_has_breaking_changes(&self.added_fields, &self.updated_fields)

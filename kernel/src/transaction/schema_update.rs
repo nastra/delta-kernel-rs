@@ -96,7 +96,7 @@ pub(crate) fn evolve_metadata_to_schema(
     validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
     // Property updates cannot enable change data feed on an existing table, so the read
     // configuration decides the reserved-name check. The `delta.dataSkippingStatsColumns` check
-    // runs on the final configuration in the builder, see `validate_stats_columns_unchanged`.
+    // runs on the final configuration in the builder, see `validate_schema_references_retained`.
     validate_schema(
         &schema,
         column_mapping_mode,

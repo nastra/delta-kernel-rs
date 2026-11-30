@@ -330,8 +330,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - dropping or renaming a partition column or a `delta.dataSkippingStatsColumns` column,
     ///   dropping a clustering column, or renaming a collated field.
     ///
-    /// It also rejects tables with `icebergCompatV2` or `icebergCompatV3`, `allowColumnDefaults`,
-    /// generated columns, or CHECK constraints, and it cannot be combined with
+    /// It also rejects tables with CHECK constraints, and the table guards listed on
+    /// [`build`](Self::build) apply. It cannot be combined with
     /// [`add_column`](Self::add_column), [`add_column_at`](Self::add_column_at), or
     /// [`set_nullable`](Self::set_nullable) in the same transaction.
     pub fn with_updated_schema(mut self, schema: SchemaRef) -> Self {
