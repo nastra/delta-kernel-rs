@@ -178,6 +178,7 @@ mod tests {
 
     use rstest::rstest;
     use strum::IntoEnumIterator as _;
+    use test_utils::assert_result_error_with_message;
 
     use super::*;
     use crate::actions::Protocol;
@@ -240,14 +241,6 @@ mod tests {
             .metadata()
             .clone()
             .with_configuration(configuration)
-    }
-
-    fn assert_error_contains<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
-        let error = result.unwrap_err().to_string();
-        assert!(
-            error.contains(expected),
-            "error={error}, expected={expected}"
-        );
     }
 
     fn nested_ids(config: &TableConfiguration, field: &str) -> Option<MetadataValue> {
@@ -313,10 +306,8 @@ mod tests {
         #[case] expected_reader_features: Option<Vec<TableFeature>>,
     ) {
         let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
-        let read_config = with_protocol(
-            snapshot.table_configuration(),
-            Protocol::try_new_legacy(reader_version, 2).unwrap(),
-        );
+        let protocol = Protocol::try_new_legacy(reader_version, 2).unwrap();
+        let read_config = with_pm(snapshot.table_configuration(), None, Some(protocol));
 
         let prepared = add_column(&read_config, added).unwrap();
 
@@ -385,14 +376,12 @@ mod tests {
             TableFeature::CollationsPreview,
             TableFeature::DomainMetadata,
         ]);
-        let read_config = with_protocol(
-            &created,
-            Protocol::try_new_modern(
-                protocol.reader_features().unwrap().to_vec(),
-                writer_features,
-            )
-            .unwrap(),
-        );
+        let protocol = Protocol::try_new_modern(
+            protocol.reader_features().unwrap().to_vec(),
+            writer_features,
+        )
+        .unwrap();
+        let read_config = with_pm(&created, None, Some(protocol));
 
         let prepared = add_column(&read_config, collated_string_field()).unwrap();
 
@@ -411,17 +400,12 @@ mod tests {
     fn protocol_upgrade_lists_writer_only_column_mapping_as_reader_feature() {
         let (_engine, snapshot, _tempdir) = load_test_table("table-without-dv-small").unwrap();
         let loaded = snapshot.table_configuration();
-        let read_config = TableConfiguration::try_new(
-            loaded.metadata().clone(),
-            Protocol::try_new_modern(
-                Vec::<TableFeature>::new(),
-                [TableFeature::AppendOnly, TableFeature::ColumnMapping],
-            )
-            .unwrap(),
-            loaded.table_root().clone(),
-            loaded.version(),
+        let protocol = Protocol::try_new_modern(
+            Vec::<TableFeature>::new(),
+            [TableFeature::AppendOnly, TableFeature::ColumnMapping],
         )
         .unwrap();
+        let read_config = with_pm(loaded, None, Some(protocol));
 
         let prepared = add_column(
             &read_config,
@@ -445,8 +429,13 @@ mod tests {
         );
     }
 
-    fn with_protocol(config: &TableConfiguration, protocol: Protocol) -> TableConfiguration {
-        TableConfiguration::try_new_from(config, None, Some(protocol), config.version()).unwrap()
+    /// Returns `config` with its metadata and/or protocol replaced.
+    fn with_pm(
+        config: &TableConfiguration,
+        metadata: Option<Metadata>,
+        protocol: Option<Protocol>,
+    ) -> TableConfiguration {
+        TableConfiguration::try_new_from(config, metadata, protocol, config.version()).unwrap()
     }
 
     fn collated_string_field() -> StructField {
@@ -612,7 +601,7 @@ mod tests {
     ) {
         let read_config = create_test_table(test_schema_flat(), create_properties);
         let requested = with_configuration(&read_config, changes);
-        assert_error_contains(
+        assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, has_schema_changes),
             expected,
         );
@@ -627,7 +616,7 @@ mod tests {
             .get(MATERIALIZED_ROW_ID_COLUMN_NAME)
             .unwrap()
             .clone();
-        assert_error_contains(
+        assert_result_error_with_message(
             add_column(&read_config, StructField::nullable(name, DataType::LONG)),
             "is reserved for internal use",
         );
@@ -692,17 +681,12 @@ mod tests {
         let stripped = DropNestedIds
             .transform_struct(&created.logical_schema())
             .into_owned();
-        let read_config = TableConfiguration::try_new(
-            created
-                .metadata()
-                .clone()
-                .with_schema(Arc::new(stripped))
-                .unwrap(),
-            created.protocol().clone(),
-            created.table_root().clone(),
-            created.version(),
-        )
-        .unwrap();
+        let metadata = created
+            .metadata()
+            .clone()
+            .with_schema(Arc::new(stripped))
+            .unwrap();
+        let read_config = with_pm(&created, Some(metadata), None);
         let read_max_id = read_config
             .table_properties()
             .column_mapping_max_column_id
@@ -756,15 +740,10 @@ mod tests {
         reader_features.push(TableFeature::DeletionVectors);
         let mut writer_features = protocol.writer_features().unwrap().to_vec();
         writer_features.push(TableFeature::DeletionVectors);
-        let read_config = TableConfiguration::try_new(
-            created.metadata().clone(),
-            Protocol::try_new_modern(reader_features, writer_features).unwrap(),
-            created.table_root().clone(),
-            created.version(),
-        )
-        .unwrap();
+        let protocol = Protocol::try_new_modern(reader_features, writer_features).unwrap();
+        let read_config = with_pm(&created, None, Some(protocol));
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        assert_error_contains(
+        assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, false),
             "Table features [deletionVectors] are incompatible with icebergCompatV2",
         );
@@ -784,7 +763,7 @@ mod tests {
         let requested = with_configuration(&read_config, changes);
         let result = prepare_update_table_metadata(&read_config, requested, false);
         match expected_error {
-            Some(expected) => assert_error_contains(result, expected),
+            Some(expected) => assert_result_error_with_message(result, expected),
             None => {
                 result.unwrap();
             }
@@ -814,13 +793,7 @@ mod tests {
             to_stable(protocol.writer_features().unwrap()),
         )
         .unwrap();
-        let read_config = TableConfiguration::try_new(
-            created.metadata().clone(),
-            protocol,
-            created.table_root().clone(),
-            created.version(),
-        )
-        .unwrap();
+        let read_config = with_pm(&created, None, Some(protocol));
         assert!(read_config.is_feature_supported(&TableFeature::FileType));
         assert!(!read_config.is_feature_supported(&TableFeature::FileTypePreview));
         read_config
@@ -873,13 +846,7 @@ mod tests {
             .column_mapping_max_column_id
             .unwrap();
         let stale = with_configuration(&created, &[(COLUMN_MAPPING_MAX_COLUMN_ID, Some("1"))]);
-        let read_config = TableConfiguration::try_new(
-            stale,
-            created.protocol().clone(),
-            created.table_root().clone(),
-            created.version(),
-        )
-        .unwrap();
+        let read_config = with_pm(&created, Some(stale), None);
 
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
@@ -989,19 +956,14 @@ mod tests {
             field
         }))
         .unwrap();
-        let read_config = TableConfiguration::try_new(
-            created
-                .metadata()
-                .clone()
-                .with_schema(Arc::new(schema))
-                .unwrap(),
-            created.protocol().clone(),
-            created.table_root().clone(),
-            created.version(),
-        )
-        .unwrap();
+        let metadata = created
+            .metadata()
+            .clone()
+            .with_schema(Arc::new(schema))
+            .unwrap();
+        let read_config = with_pm(&created, Some(metadata), None);
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        assert_error_contains(
+        assert_result_error_with_message(
             prepare_update_table_metadata(&read_config, requested, false),
             "is reserved for internal use",
         );

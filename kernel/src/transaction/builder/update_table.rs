@@ -674,6 +674,7 @@ mod tests {
     use rstest::rstest;
     use rstest_reuse::{apply, template};
     use tempfile::TempDir;
+    use test_utils::assert_result_error_with_message;
 
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
@@ -688,7 +689,9 @@ mod tests {
     use crate::schema::{DataType, StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
-    use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3};
+    use crate::table_properties::{
+        ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, MATERIALIZED_ROW_ID_COLUMN_NAME,
+    };
     use crate::transaction::create_table::create_table;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
@@ -1105,21 +1108,17 @@ mod tests {
             .table_configuration()
             .metadata()
             .configuration()
-            .get("delta.rowTracking.materializedRowIdColumnName")
+            .get(MATERIALIZED_ROW_ID_COLUMN_NAME)
             .unwrap()
             .clone();
 
-        let error = snapshot
+        let result = snapshot
             .clone()
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable(reserved_name, DataType::LONG))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
 
-        assert!(
-            error.to_string().contains("is reserved for internal use"),
-            "{error}"
-        );
+        assert_result_error_with_message(result, "is reserved for internal use");
         let reloaded = Snapshot::builder_for("memory:///").build(engine.as_ref())?;
         assert_eq!(reloaded.version(), snapshot.version());
         Ok(())
