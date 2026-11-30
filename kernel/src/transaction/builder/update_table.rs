@@ -7,7 +7,7 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
-use super::update_metadata::{prepare_update_table_metadata, validate_references_retained};
+use super::update_metadata::prepare_update_table_metadata;
 use crate::actions::Metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
@@ -581,21 +581,17 @@ fn try_new_update_table<MODE: ExecutionMode>(
         metadata
     };
     let (effective_table_config, should_emit_protocol) = if should_emit_metadata {
-        let prepared =
-            prepare_update_table_metadata(&effective_table_config, metadata, has_schema_changes)?;
+        // This builder cannot change clustering columns, so the snapshot's are final.
+        let prepared = prepare_update_table_metadata(
+            &effective_table_config,
+            metadata,
+            has_schema_changes,
+            clustering_columns.as_deref(),
+        )?;
         (prepared.table_config, prepared.should_emit_protocol)
     } else {
         (effective_table_config, false)
     };
-    if has_schema_changes {
-        // This builder cannot change clustering columns, so the snapshot's are final. Stats
-        // columns come from the final configuration, so a property change is checked too.
-        validate_references_retained(
-            read_snapshot.table_configuration(),
-            &effective_table_config,
-            clustering_columns.as_deref(),
-        )?;
-    }
 
     Ok(Transaction {
         read_snapshot_opt: Some(read_snapshot),

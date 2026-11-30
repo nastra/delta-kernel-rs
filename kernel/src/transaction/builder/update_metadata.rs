@@ -47,11 +47,14 @@ pub(super) struct PreparedUpdateTableMetadata {
 ///
 /// The final configuration must pass the write-time checks CREATE TABLE also runs (Kernel write
 /// support, IcebergCompat, UniForm, and row-tracking column names), and an `icebergCompatV2` table
-/// must not support `deletionVectors`.
+/// must not support `deletionVectors`. With schema changes, the clustering columns
+/// (`physical_clustering_columns`, by physical name) and `delta.dataSkippingStatsColumns` must
+/// still resolve to the same fields.
 pub(super) fn prepare_update_table_metadata(
     read_config: &TableConfiguration,
     requested: Metadata,
     has_schema_changes: bool,
+    physical_clustering_columns: Option<&[ColumnName]>,
 ) -> Result<PreparedUpdateTableMetadata> {
     let mut configuration = requested.configuration().clone();
     validate_transitions(read_config, &configuration, has_schema_changes)?;
@@ -105,6 +108,9 @@ pub(super) fn prepare_update_table_metadata(
         TableConfiguration::try_new_with_schema(read_config, metadata, schema)?
     };
     validate_final_configuration(&table_config)?;
+    if has_schema_changes {
+        validate_references_retained(read_config, &table_config, physical_clustering_columns)?;
+    }
     Ok(PreparedUpdateTableMetadata {
         table_config,
         should_emit_protocol,
@@ -181,7 +187,7 @@ fn validate_final_configuration(table_config: &TableConfiguration) -> Result<()>
 /// clustering reference; dropping it would leave a dangling reference.
 /// `delta.dataSkippingStatsColumns` names columns by logical path, so its entries must not be
 /// dropped or renamed. Partition columns are checked earlier, by `evolve_metadata_to_schema`.
-pub(super) fn validate_references_retained(
+fn validate_references_retained(
     read_config: &TableConfiguration,
     final_config: &TableConfiguration,
     physical_clustering_columns: Option<&[ColumnName]>,
@@ -330,7 +336,7 @@ mod tests {
     ) -> Result<PreparedUpdateTableMetadata> {
         let metadata =
             evolve_metadata(read_config, vec![SchemaOperation::add_column(None, field)])?;
-        prepare_update_table_metadata(read_config, metadata, true)
+        prepare_update_table_metadata(read_config, metadata, true, None)
     }
 
     /// Returns the read metadata with `changes` applied: `Some` sets a key, `None` removes it.
@@ -648,7 +654,7 @@ mod tests {
         let read_config = create_test_table(schema, &[]);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, None).unwrap();
 
         let config = &prepared.table_config;
         assert!(prepared.should_emit_protocol);
@@ -718,7 +724,7 @@ mod tests {
         let read_config = with_pm(&created, Some(metadata), None);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, None).unwrap();
 
         let config = &prepared.table_config;
         let base = configured_max_id.unwrap_or(0);
@@ -767,7 +773,7 @@ mod tests {
         let read_config = create_test_table(test_schema_flat(), create_properties);
         let requested = with_configuration(&read_config, changes);
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, has_schema_changes),
+            prepare_update_table_metadata(&read_config, requested, has_schema_changes, None),
             expected,
         );
     }
@@ -866,7 +872,7 @@ mod tests {
                 (ENABLE_ICEBERG_COMPAT_V2, Some(compat_value)),
             ],
         );
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, None).unwrap();
 
         let config = &prepared.table_config;
         assert!(!prepared.should_emit_protocol);
@@ -895,7 +901,7 @@ mod tests {
         let assigned = assign_iceberg_compat_nested_ids(&schema, &mut configuration).unwrap();
         assert!(Arc::ptr_eq(&assigned, &schema));
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, None).unwrap();
         assert_eq!(
             prepared.table_config.logical_schema(),
             read_config.logical_schema()
@@ -921,7 +927,7 @@ mod tests {
         let read_config = with_pm(&created, None, Some(protocol));
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_update_table_metadata(&read_config, requested, false, None),
             "Table features [deletionVectors] are incompatible with icebergCompatV2",
         );
     }
@@ -938,7 +944,7 @@ mod tests {
     ) {
         let read_config = iceberg_compat_v2_table();
         let requested = with_configuration(&read_config, changes);
-        let result = prepare_update_table_metadata(&read_config, requested, false);
+        let result = prepare_update_table_metadata(&read_config, requested, false, None);
         match expected_error {
             Some(expected) => assert_result_error_with_message(result, expected),
             None => {
@@ -980,10 +986,10 @@ mod tests {
 
     #[rstest]
     #[case::property_added(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, with_configuration(c, &[("app.key", Some("value"))]), false)
+        prepare_update_table_metadata(c, with_configuration(c, &[("app.key", Some("value"))]), false, None)
     })]
     #[case::property_removed(|c: &TableConfiguration| {
-        prepare_update_table_metadata(c, with_configuration(c, &[("app.owner", None)]), false)
+        prepare_update_table_metadata(c, with_configuration(c, &[("app.owner", None)]), false, None)
     })]
     #[case::string_column_added(|c: &TableConfiguration| {
         add_column(c, StructField::nullable("added", DataType::STRING))
@@ -1026,7 +1032,7 @@ mod tests {
         let read_config = with_pm(&created, Some(stale), None);
 
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, None).unwrap();
 
         assert_eq!(
             prepared.table_config.logical_schema(),
@@ -1049,7 +1055,7 @@ mod tests {
         assert_eq!(read_config.protocol().min_writer_version(), 2);
         let requested = with_configuration(&read_config, &[(COLUMN_MAPPING_MODE, Some("name"))]);
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, false).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, false, None).unwrap();
 
         assert!(prepared.should_emit_protocol);
         let protocol = prepared.table_config.protocol();
@@ -1102,7 +1108,7 @@ mod tests {
             .with_schema(Arc::new(schema))
             .unwrap();
 
-        let prepared = prepare_update_table_metadata(&read_config, requested, true).unwrap();
+        let prepared = prepare_update_table_metadata(&read_config, requested, true, None).unwrap();
 
         assert!(
             !prepared
@@ -1141,7 +1147,7 @@ mod tests {
         let read_config = with_pm(&created, Some(metadata), None);
         let requested = with_configuration(&read_config, &[("app.key", Some("value"))]);
         assert_result_error_with_message(
-            prepare_update_table_metadata(&read_config, requested, false),
+            prepare_update_table_metadata(&read_config, requested, false, None),
             "is reserved for internal use",
         );
     }
