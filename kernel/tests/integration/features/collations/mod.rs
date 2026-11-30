@@ -181,7 +181,7 @@ fn committer() -> Box<FileSystemCommitter> {
     Box::new(FileSystemCommitter::new())
 }
 
-fn physical_name(field: &StructField) -> &str {
+pub(super) fn physical_name(field: &StructField) -> &str {
     match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
         Some(MetadataValue::String(name)) => name,
         _ => field.name(),

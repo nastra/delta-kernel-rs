@@ -297,8 +297,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // Whether to emit a Protocol action. True for CREATE TABLE and for updates that add table
     // features.
     should_emit_protocol: bool,
-    // Whether to emit a Metadata action. True for CREATE TABLE and transactions with staged
-    // schema or property changes, false otherwise.
+    // Emit a Metadata action: CREATE TABLE, or an update whose metadata differs from the read
+    // snapshot or whose request forces one.
     should_emit_metadata: bool,
     committer: Box<dyn Committer>,
     operation: CommitOperation,
@@ -319,7 +319,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     commit_timestamp: i64,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
-    // System-generated domain metadata produced by create-table transforms, e.g. clustering.
+    // System-generated domain metadata, e.g. the clustering domain written by CREATE TABLE or by
+    // an update that changes clustering columns.
     system_domain_metadata_additions: Vec<DomainMetadata>,
     // Row-tracking high-water mark explicitly provided by the caller.
     provided_row_tracking_high_water_mark: Option<i64>,
@@ -348,9 +349,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // exclusive, so a single field makes staging both unrepresentable.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     manifest_write: Option<ManifestWrite>,
-    // Clustering columns from domain metadata. Only populated if the ClusteredTable feature is
-    // enabled. Used for determining which columns require statistics collection. Expected to be
-    // physical column names.
+    // Physical clustering columns this transaction commits: the created or requested columns, or
+    // else the snapshot's; `None` if unclustered. Drives forced stats collection.
     physical_clustering_columns: Option<Vec<ColumnName>>,
     // PhantomType marker for transaction state (UpdateTable or CreateTable).
     // Zero-sized; only affects the type system.
@@ -1092,7 +1092,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         match (self.is_create_table(), &self.operation) {
             (true, CommitOperation::CreateTable) => Ok(()),
             (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if !self.should_emit_metadata =>
+                if !self.has_table_level_actions() =>
             {
                 Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one table change",
@@ -1128,6 +1128,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 "CREATE TABLE cannot use an update-table transaction",
             )),
         }
+    }
+
+    /// True iff this transaction commits a Metadata, Protocol, or system domain metadata action,
+    /// the actions that make up an ALTER TABLE.
+    fn has_table_level_actions(&self) -> bool {
+        self.should_emit_metadata
+            || self.should_emit_protocol
+            || !self.system_domain_metadata_additions.is_empty()
     }
 
     /// True iff this transaction stages any data-file batch (add, remove, or DV update).
@@ -1618,6 +1626,7 @@ mod tests {
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
     use crate::arrow::record_batch::RecordBatch;
+    use crate::clustering::create_clustering_domain_metadata;
     use crate::committer::{CommitResponse, FileSystemCommitter, PublishMetadata};
     use crate::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
     use crate::engine::arrow_data::ArrowEngineData;
@@ -2978,6 +2987,23 @@ mod tests {
         let error = result.expect_err("invalid internal operation must be rejected");
         assert!(matches!(&error, KernelError::InvalidTransactionState(_)));
         assert!(error.to_string().contains(expected), "{error}");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::protocol_only(true)]
+    #[case::system_domain_only(false)]
+    fn alter_with_only_protocol_or_system_domain_passes(#[case] protocol_only: bool) -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
+        txn.operation = CommitOperation::UpdateTable(UpdateTableOperation::AlterTable);
+        txn.data_change = false;
+        if protocol_only {
+            txn.should_emit_protocol = true;
+        } else {
+            txn.system_domain_metadata_additions = vec![create_clustering_domain_metadata(&[])];
+        }
+        assert!(!txn.should_emit_metadata);
+        txn.validate_operation_compatibility()?;
         Ok(())
     }
 

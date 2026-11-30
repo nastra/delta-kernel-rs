@@ -11,14 +11,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use itertools::Itertools;
 use url::Url;
 use uuid::Uuid;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use crate::actions::{DomainMetadata, Metadata, Protocol};
-use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
+use crate::clustering::resolve_clustering_domain_metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::validation::validate_schema;
@@ -30,12 +29,10 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_PREFIX,
     SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature, V2_VALIDATOR, add_feature_to_lists,
-    add_schema_required_features,
-    assign_column_mapping_metadata, auto_enable_property_driven_features,
-    ensure_domain_metadata_dependency, find_max_column_id_in_schema,
-    get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
-    strip_stray_column_mapping_metadata,
-    validate_iceberg_compat_if_needed,
+    add_schema_required_features, assign_column_mapping_metadata,
+    auto_enable_property_driven_features, ensure_domain_metadata_dependency,
+    find_max_column_id_in_schema, get_column_mapping_mode_from_properties,
+    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     APPEND_ONLY, CHECKPOINT_INTERVAL, CHECKPOINT_POLICY, CHECKPOINT_WRITE_STATS_AS_JSON,
@@ -221,29 +218,6 @@ impl ValidatedTableProperties {
     }
 }
 
-/// Test-only helper for clustering support during table creation.
-///
-/// Validates clustering columns, selects `ClusteredTable` and its `DomainMetadata` dependency,
-/// and creates the domain metadata action.
-#[cfg(test)]
-fn validate_clustering_and_make_domain_metadata(
-    logical_schema: &SchemaRef,
-    logical_columns: &[ColumnName],
-    reader_features: &mut Vec<TableFeature>,
-    writer_features: &mut Vec<TableFeature>,
-) -> KernelResult<DomainMetadata> {
-    validate_clustering_columns(logical_schema, logical_columns)?;
-
-    add_feature_to_lists(
-        TableFeature::ClusteredTable,
-        reader_features,
-        writer_features,
-    );
-    ensure_domain_metadata_dependency(reader_features, writer_features);
-
-    Ok(create_clustering_domain_metadata(logical_columns))
-}
-
 /// Result of applying data layout configuration during table creation.
 ///
 /// Contains all outputs needed by `build()` from the data layout processing step.
@@ -259,9 +233,10 @@ struct DataLayoutResult {
 
 /// Validates partition columns against the table schema.
 ///
-/// Similar to [`validate_clustering_columns`] (duplicate check, schema lookup), but with
-/// stricter constraints: partition columns must be top-level and primitive-typed, while
-/// clustering columns may be nested and accept all stats-eligible types.
+/// Similar to [`validate_clustering_columns`](crate::clustering::validate_clustering_columns)
+/// (duplicate check, schema lookup), but with stricter constraints: partition columns must be
+/// top-level and primitive-typed, while clustering columns may be nested and accept all
+/// stats-eligible types.
 ///
 /// Partition columns must be:
 /// 1. Top-level columns (nested paths are not supported)
@@ -323,8 +298,8 @@ fn validate_partition_columns(
 /// Handles all [`DataLayout`] variants:
 ///
 /// - **None**: Returns defaults (no domain metadata, no clustering/partition columns).
-/// - **Clustered**: Validates clustering columns, resolves to physical names, adds the
-///   `ClusteredTable` feature, creates clustering domain metadata.
+/// - **Clustered**: Requires at least one column, validates clustering columns, resolves to
+///   physical names, adds the `ClusteredTable` feature, creates clustering domain metadata.
 /// - **Partitioned**: Validates partition columns and stores logical names. No domain metadata or
 ///   special features are needed (partitioning is a core Delta feature).
 fn apply_data_layout(
@@ -337,26 +312,19 @@ fn apply_data_layout(
         DataLayout::None => Ok(DataLayoutResult::default()),
 
         DataLayout::Clustered { columns } => {
-            // Normalize clustering column names to match schema casing. This allows users
-            // to specify clustering columns case-insensitively (e.g. schema has columns
-            // "A", "B", "C" and user clusters by "c", "a").
-            let normalized = normalize_column_names_to_schema_casing(effective_schema, columns);
-            validate_clustering_columns(effective_schema, &normalized)?;
-
-            let physical_columns: Vec<ColumnName> = normalized
-                .iter()
-                .map(|c| {
-                    get_any_level_column_physical_name(effective_schema, c, column_mapping_mode)
-                })
-                .try_collect()?;
+            if columns.is_empty() {
+                return Err(KernelError::generic(
+                    "Clustering requires at least one column",
+                ));
+            }
+            let (physical_columns, dm) =
+                resolve_clustering_domain_metadata(effective_schema, columns, column_mapping_mode)?;
 
             add_feature_to_lists(
                 TableFeature::ClusteredTable,
                 &mut validated.reader_features,
                 &mut validated.writer_features,
             );
-
-            let dm = create_clustering_domain_metadata(&physical_columns);
 
             Ok(DataLayoutResult {
                 system_domain_metadata: vec![dm],
@@ -1206,6 +1174,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::datatypes::Schema as ArrowSchema;
     use crate::arrow::record_batch::RecordBatch;
+    use crate::clustering::{create_clustering_domain_metadata, validate_clustering_columns};
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
@@ -1227,6 +1196,26 @@ mod tests {
         field_with_generation_expression, install_thread_local_metrics_reporter,
     };
     use crate::{Error, KernelError, Result};
+
+    /// Validates clustering columns, selects `ClusteredTable` and its `DomainMetadata` dependency,
+    /// and creates the domain metadata action.
+    fn validate_clustering_and_make_domain_metadata(
+        logical_schema: &SchemaRef,
+        logical_columns: &[ColumnName],
+        reader_features: &mut Vec<TableFeature>,
+        writer_features: &mut Vec<TableFeature>,
+    ) -> KernelResult<DomainMetadata> {
+        validate_clustering_columns(logical_schema, logical_columns)?;
+
+        add_feature_to_lists(
+            TableFeature::ClusteredTable,
+            reader_features,
+            writer_features,
+        );
+        ensure_domain_metadata_dependency(reader_features, writer_features);
+
+        Ok(create_clustering_domain_metadata(logical_columns))
+    }
 
     fn test_schema() -> SchemaRef {
         schema_ref! { not_null "id": INTEGER }
@@ -2123,6 +2112,7 @@ mod tests {
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
     #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
     #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "Duplicate partition column")]
+    #[case::clustered_empty(DataLayout::Clustered { columns: vec![] }, "at least one column")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]
     fn test_apply_data_layout_validation_errors(

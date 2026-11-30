@@ -53,9 +53,9 @@ impl DataLayout {
     /// construct the [`DataLayout::Clustered`] variant directly with multi-segment
     /// [`ColumnName`] values.
     ///
-    /// This method constructs the layout without validation. Full validation
-    /// (duplicates, schema compatibility, data types) is performed during
-    /// `CreateTableTransactionBuilder::build()` via `validate_clustering_columns()`.
+    /// This method constructs the layout without validation.
+    /// `CreateTableTransactionBuilder::build()` rejects an empty list, duplicates, unresolved
+    /// columns, and types without min/max statistics.
     ///
     /// # Examples
     ///

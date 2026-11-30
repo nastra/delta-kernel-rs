@@ -7,8 +7,9 @@ use delta_kernel_derive::internal_api;
 
 use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
-use super::update_metadata::prepare_update_table_metadata;
+use super::update_metadata::{UpdateMetadataIntent, prepare_update_table_metadata};
 use crate::actions::Metadata;
+use crate::clustering::resolve_clustering_domain_metadata;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::StructField;
@@ -39,8 +40,9 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 ///
 /// # Schema changes
 ///
-/// Use **ALTER TABLE** for a standalone metadata change without changing table data, such as
-/// adding a nullable column or setting table properties without writing data files. Select
+/// Use **ALTER TABLE** for a standalone metadata change that writes no data files, such as
+/// adding a nullable column, setting table properties, or changing clustering columns with
+/// [`with_clustering_columns`](UpdateTableTransactionBuilder::with_clustering_columns). Select
 /// [`UpdateTableOperation::AlterTable`].
 ///
 /// Use **schema evolution during a write** to change the schema while writing or rewriting data
@@ -48,9 +50,9 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// [`UpdateTableOperation::Write`], and configure the schema changes on the same builder. The same
 /// builder also accepts table-property updates alongside a write.
 ///
-/// In both workflows, configure schema operations and property updates before `build()`, which
-/// validates and applies them. For schema evolution, stage data-file changes on the returned
-/// [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
+/// In both workflows, configure schema operations, property updates, and clustering changes before
+/// `build()`, which validates and applies them. For schema evolution, stage data-file changes on
+/// the returned [`Transaction`], using the evolved schema provided by [`Transaction::write_state`].
 ///
 /// When the evolved schema needs a table feature that the protocol lacks, such as `timestampNtz`
 /// for a `TIMESTAMP_NTZ` column, `build()` adds the feature and the transaction also commits a
@@ -58,7 +60,7 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 ///
 /// Set `data_change` when constructing the builder: `true` for logical data changes, or `false`
 /// for metadata-only changes and data-preserving rewrites. `ALTER TABLE` requires `false` and at
-/// least one schema or property change, while blind append requires `true`.
+/// least one schema, property, or clustering change, while blind append requires `true`.
 /// [`build`](UpdateTableTransactionBuilder::build) rejects incompatible intent; commit validates
 /// the staged file actions and rejects any staged data-file batches or manifest writes for
 /// `ALTER TABLE`.
@@ -77,6 +79,8 @@ pub struct UpdateTableBuilderState {
     /// call; later calls override earlier values for the same canonical key at build.
     properties_added: Vec<Vec<(String, String)>>,
     properties_removed: HashSet<String>,
+    /// Logical clustering columns that replace the current ones. An empty list clears them.
+    clustering_columns: Option<Vec<ColumnName>>,
     domain_metadata_removals: Vec<String>,
     is_blind_append: bool,
 }
@@ -88,7 +92,9 @@ impl UpdateTableBuilderState {
     }
 
     fn has_metadata_changes(&self) -> bool {
-        self.schema_changes.is_some() || self.has_property_changes()
+        self.schema_changes.is_some()
+            || self.has_property_changes()
+            || self.clustering_columns.is_some()
     }
 }
 
@@ -114,6 +120,10 @@ impl<MODE: ExecutionMode> std::fmt::Debug for TransactionBuilder<UpdateTable, MO
                 "properties_removed_count",
                 &self.local_state.properties_removed.len(),
             )
+            .field(
+                "clustering_column_count",
+                &self.local_state.clustering_columns.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -133,6 +143,7 @@ impl TransactionBuilder<UpdateTable> {
                 schema_changes: None,
                 properties_added: Vec::new(),
                 properties_removed: HashSet::new(),
+                clustering_columns: None,
                 domain_metadata_removals: Vec::new(),
                 is_blind_append: false,
             },
@@ -146,8 +157,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Blind appends add new files without depending on existing table state. Commit validation
     /// requires staged Add metadata and rejects staged Remove metadata or deletion-vector batches.
-    /// Blind append is also invalid for `ALTER TABLE`, schema changes, property changes, or
-    /// `dataChange = false`.
+    /// Blind append is also invalid for `ALTER TABLE`, schema changes, property changes,
+    /// clustering changes, or `dataChange = false`.
     pub fn with_blind_append(mut self) -> Self {
         self.local_state.is_blind_append = true;
         self
@@ -278,6 +289,30 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         self
     }
 
+    /// Replaces the table's clustering columns with `columns`, in order.
+    ///
+    /// Each column is a logical path, possibly nested, matched case-insensitively against the
+    /// schema that results from this transaction's schema changes. The commit records the physical
+    /// paths in the `delta.clustering` domain metadata. An empty list clears the clustering columns
+    /// but keeps the `clustering` table feature. On a table without clustering, any call, including
+    /// one with an empty list, adds the `clustering` and `domainMetadata` features. Without this
+    /// call, the transaction keeps the current clustering columns. Repeated calls replace earlier
+    /// ones.
+    ///
+    /// Existing files are not rewritten or checked for statistics on the new columns; files
+    /// written from this transaction on collect statistics for them. The commit may also include a
+    /// Metadata action, for example to repair a stale `delta.columnMapping.maxColumnId`.
+    ///
+    /// [`build`](Self::build) rejects partitioned tables, blind appends, columns that do not
+    /// resolve, duplicate columns, and columns whose type does not support min/max statistics.
+    pub fn with_clustering_columns(
+        mut self,
+        columns: impl IntoIterator<Item = ColumnName>,
+    ) -> Self {
+        self.local_state.clustering_columns = Some(columns.into_iter().collect());
+        self
+    }
+
     /// Adds a user-controlled domain metadata removal to the transaction.
     ///
     /// If the domain exists, commit emits a tombstone that preserves its previous configuration.
@@ -304,13 +339,14 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - `engine`: Provides table-state reads needed during validation.
     /// - `committer`: Executes the eventual atomic commit.
     ///
-    /// For clustered tables, building performs log replay to load clustering columns from domain
-    /// metadata and may therefore incur additional I/O.
+    /// For clustered tables without a `with_clustering_columns` request, building performs log
+    /// replay to load the current clustering columns and may therefore incur additional I/O.
     ///
     /// # Errors
     ///
     /// Returns an error for:
     /// - Invalid operation intent, including incompatible blind-append, schema, or property intent.
+    /// - Invalid clustering columns, or a clustering change on a partitioned table or blind append.
     /// - Unsupported table writes, schema evolution, property updates, or CDF validation failures.
     /// - A resulting table configuration that Kernel cannot write, including when only properties
     ///   change: for example, row tracking enabled without materialized column names, invalid
@@ -369,6 +405,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append cannot include property changes",
             ));
         }
+        if self.local_state.is_blind_append && self.local_state.clustering_columns.is_some() {
+            return Err(KernelError::invalid_transaction_state(
+                "blind append cannot include clustering changes",
+            ));
+        }
         validate_properties_removed_keys(&self.local_state.properties_removed)?;
         // Overlap check needs canonical add keys (`DELTA.checkpointInterval` vs remove of
         // `delta.checkpointInterval`).
@@ -423,6 +464,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         schema_changes,
         properties_added,
         properties_removed,
+        clustering_columns,
         domain_metadata_removals,
         is_blind_append,
     } = local_state;
@@ -437,11 +479,6 @@ fn try_new_update_table<MODE: ExecutionMode>(
     // formulas.
 
     // TODO(#3240): Validate that the two materialized row-tracking column names are distinct.
-
-    // Read clustering columns from snapshot (returns None if clustering not enabled)
-    let clustering_columns = read_snapshot
-        .reader()
-        .get_physical_clustering_columns(engine)?;
 
     let commit_timestamp = current_time_ms()?;
 
@@ -500,18 +537,49 @@ fn try_new_update_table<MODE: ExecutionMode>(
         )
     };
     let has_property_removes = !properties_removed.is_empty();
-    let should_emit_metadata = has_schema_changes || has_property_adds || has_property_removes;
     let metadata = if has_property_adds || has_property_removes {
         apply_table_property_changes(metadata, properties_added, properties_removed)
     } else {
         metadata
     };
-    let (effective_table_config, should_emit_protocol) = if should_emit_metadata {
-        let prepared =
-            prepare_update_table_metadata(&effective_table_config, metadata, has_schema_changes)?;
-        (prepared.table_config, prepared.should_emit_protocol)
-    } else {
-        (effective_table_config, false)
+    if clustering_columns.is_some() {
+        reject_clustering_on_partitioned_table(&effective_table_config)?;
+    }
+    let intent = UpdateMetadataIntent {
+        has_schema_changes,
+        force_emit_metadata: has_property_adds || has_property_removes,
+        clustering_required: clustering_columns.is_some(),
+    };
+    let requires_preparation = intent.requires_preparation();
+    let (effective_table_config, should_emit_metadata, should_emit_protocol) =
+        if requires_preparation {
+            let prepared =
+                prepare_update_table_metadata(&effective_table_config, metadata, intent)?;
+            (
+                prepared.table_config,
+                prepared.should_emit_metadata,
+                prepared.should_emit_protocol,
+            )
+        } else {
+            (effective_table_config, false, false)
+        };
+    // Resolve against the final schema and column mapping mode.
+    let (physical_clustering_columns, system_domain_metadata_additions) = match clustering_columns {
+        Some(columns) => {
+            let (physical_columns, domain_metadata) = resolve_clustering_domain_metadata(
+                effective_table_config.logical_schema_ref(),
+                &columns,
+                effective_table_config.column_mapping_mode(),
+            )?;
+            (Some(physical_columns), vec![domain_metadata])
+        }
+        // No clustering change: keep the snapshot's columns (None if unclustered).
+        None => (
+            read_snapshot
+                .reader()
+                .get_physical_clustering_columns(engine)?,
+            Vec::new(),
+        ),
     };
 
     Ok(Transaction {
@@ -520,7 +588,8 @@ fn try_new_update_table<MODE: ExecutionMode>(
         should_emit_protocol,
         user_domain_removals: domain_metadata_removals,
         is_blind_append,
-        physical_clustering_columns: clustering_columns,
+        system_domain_metadata_additions,
+        physical_clustering_columns,
         ..Transaction::new(
             common_state,
             effective_table_config,
@@ -530,6 +599,19 @@ fn try_new_update_table<MODE: ExecutionMode>(
             commit_timestamp,
         )
     })
+}
+
+/// Rejects a clustering change on a partitioned table. Partitioning and clustering are mutually
+/// exclusive, and an update cannot change the partition columns.
+fn reject_clustering_on_partitioned_table(table_config: &TableConfiguration) -> KernelResult<()> {
+    let partition_columns = table_config.metadata().partition_columns();
+    if !partition_columns.is_empty() {
+        return Err(KernelError::invalid_transaction_state(format!(
+            "clustering columns cannot be set on a partitioned table (partition columns: [{}])",
+            partition_columns.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// Applies `changes` to the schema of `table_config` and returns the evolved metadata. The result
@@ -677,18 +759,21 @@ mod tests {
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
     use crate::arrow::record_batch::RecordBatch;
+    use crate::clustering::create_clustering_domain_metadata;
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::expressions::ColumnName;
-    use crate::expressions::column_name;
-    use crate::schema::{DataType, StructField, schema_ref};
+    use crate::expressions::{ColumnName, column_name};
+    use crate::schema::{ArrayType, DataType, StructField, StructType, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
-    use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3};
+    use crate::table_properties::{
+        COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, ENABLE_ICEBERG_COMPAT_V2,
+        ENABLE_ICEBERG_COMPAT_V3,
+    };
     use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
@@ -1361,6 +1446,26 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    fn blind_append_rejects_clustering_changes(
+        #[values(vec![], vec![column_name!("value")])] columns: Vec<ColumnName>,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let error = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_blind_append()
+            .with_clustering_columns(columns)
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+
+        assert!(matches!(
+            &error,
+            Error::Kernel(KernelError::InvalidTransactionState(message))
+            if message == "blind append cannot include clustering changes"
+        ));
+        Ok(())
+    }
+
     #[test]
     fn empty_schema_changes_are_rejected() {
         let (_engine, snapshot, _tempdir) =
@@ -1855,6 +1960,172 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("domainMetadata"), "{error}");
+        Ok(())
+    }
+
+    #[rstest]
+    fn clustering_change_uses_last_columns_and_emits_only_needed_actions(
+        #[values(false, true)] initially_clustered: bool,
+    ) -> Result<()> {
+        let engine = SyncEngine::in_memory();
+        let layout = if initially_clustered {
+            DataLayout::clustered(["id"])
+        } else {
+            DataLayout::None
+        };
+        let snapshot = create_table("memory:///", test_schema_flat(), "test", true)
+            .with_data_layout(layout)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_clustering_columns(vec![column_name!("id")])
+            .with_clustering_columns(vec![column_name!("name")])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        let expected = vec![column_name!("name")];
+        assert_eq!(
+            transaction.physical_clustering_columns,
+            Some(expected.clone())
+        );
+        let [domain_metadata] = transaction.system_domain_metadata_additions.as_slice() else {
+            panic!("expected exactly one system domain metadata action");
+        };
+        let expected_domain_metadata = create_clustering_domain_metadata(&expected);
+        assert_eq!(domain_metadata.domain(), expected_domain_metadata.domain());
+        assert_eq!(
+            domain_metadata.configuration(),
+            expected_domain_metadata.configuration()
+        );
+        assert_eq!(transaction.should_emit_protocol, !initially_clustered);
+        assert!(!transaction.should_emit_metadata);
+        Ok(())
+    }
+
+    /// A clustering-only ALTER commits the Metadata action that preparation rewrites, here a
+    /// stale `delta.columnMapping.maxColumnId`, so the post-commit snapshot matches a reload.
+    #[test]
+    fn clustering_only_alter_emits_metadata_when_preparation_rewrites_it() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let schema = Arc::new(StructType::new_unchecked([
+            StructField::nullable("id", DataType::LONG),
+            StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
+        ]));
+        create_table(tempdir.path().to_string_lossy(), schema, "test", true)
+            .with_table_properties([
+                (COLUMN_MAPPING_MODE, "name"),
+                (ENABLE_ICEBERG_COMPAT_V2, "true"),
+            ])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+        // Commit 1 rewrites the metadata with a max column id below the assigned ids.
+        let log_dir = tempdir.path().join("_delta_log");
+        let commit_0 = std::fs::read_to_string(log_dir.join(format!("{:020}.json", 0)))
+            .map_err(KernelError::from)?;
+        let mut metadata_action: serde_json::Value = commit_0
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|action: &serde_json::Value| action.get("metaData").is_some())
+            .expect("commit 0 has a metaData action");
+        metadata_action["metaData"]["configuration"][COLUMN_MAPPING_MAX_COLUMN_ID] = "1".into();
+        std::fs::write(
+            log_dir.join(format!("{:020}.json", 1)),
+            format!("{metadata_action}\n"),
+        )
+        .map_err(KernelError::from)?;
+        let table_url = url::Url::from_directory_path(tempdir.path()).unwrap();
+        let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+        assert_eq!(
+            snapshot.table_configuration().metadata().configuration()[COLUMN_MAPPING_MAX_COLUMN_ID],
+            "1"
+        );
+
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_clustering_columns([column_name!("id")])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        assert!(transaction.should_emit_metadata);
+        let post_commit = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
+
+        let reloaded = Snapshot::builder_for(table_url).build(&engine)?;
+        assert_eq!(reloaded.version(), 2);
+        assert_eq!(
+            reloaded.table_configuration().metadata(),
+            post_commit.table_configuration().metadata()
+        );
+        assert_ne!(
+            reloaded.table_configuration().metadata().configuration()[COLUMN_MAPPING_MAX_COLUMN_ID],
+            "1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clustering_on_legacy_protocol_upgrades_to_table_features() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let read_protocol = snapshot.table_configuration().protocol().clone();
+        assert!(read_protocol.writer_features().is_none());
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_clustering_columns(vec![column_name!("value")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        assert!(transaction.should_emit_protocol);
+        let table_config = &transaction.effective_table_config;
+        assert_eq!(table_config.protocol().min_writer_version(), 7);
+        assert_eq!(
+            table_config.protocol().min_reader_version(),
+            read_protocol.min_reader_version()
+        );
+        for feature in [
+            TableFeature::ClusteredTable,
+            TableFeature::DomainMetadata,
+            TableFeature::AppendOnly,
+            TableFeature::Invariants,
+        ] {
+            assert!(table_config.is_feature_supported(&feature), "{feature}");
+        }
+        assert!(table_config.protocol().reader_features().is_none());
+        Ok(())
+    }
+
+    /// On a legacy protocol, a schema change that needs a reader-writer feature and a clustering
+    /// change on the new column upgrade the protocol in one pass.
+    #[test]
+    fn clustering_on_new_column_with_feature_upgrades_legacy_protocol_once() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .add_column(StructField::nullable("ts", DataType::TIMESTAMP_NTZ))
+            .with_clustering_columns([column_name!("ts")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        assert!(transaction.should_emit_protocol);
+        assert!(transaction.should_emit_metadata);
+        assert_eq!(
+            transaction.physical_clustering_columns,
+            Some(vec![column_name!("ts")])
+        );
+        let protocol = transaction.effective_table_config.protocol();
+        assert_eq!(protocol.min_reader_version(), 3);
+        assert_eq!(protocol.min_writer_version(), 7);
+        for feature in [
+            TableFeature::TimestampWithoutTimezone,
+            TableFeature::ClusteredTable,
+            TableFeature::DomainMetadata,
+            TableFeature::AppendOnly,
+            TableFeature::Invariants,
+        ] {
+            assert!(
+                transaction
+                    .effective_table_config
+                    .is_feature_supported(&feature),
+                "{feature}"
+            );
+        }
         Ok(())
     }
 

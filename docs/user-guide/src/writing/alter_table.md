@@ -1,8 +1,9 @@
 # Altering a table
 
-To change an existing Delta table's schema or table properties, you configure an existing-table
-transaction and commit it. A standalone ALTER commit updates metadata without rewriting data files.
-The same builder also supports schema evolution and property updates alongside a write.
+To change an existing Delta table's schema, table properties, or clustering columns, you configure
+an existing-table transaction and commit it. A standalone ALTER commit updates metadata without
+rewriting data files. The same builder also supports schema evolution, property updates, and
+clustering changes alongside a write.
 
 Before reading this page, make sure you understand
 [Creating a Table](./create_table.md) and
@@ -11,7 +12,7 @@ Before reading this page, make sure you understand
 ## ALTER TABLE versus schema evolution
 
 Use **ALTER TABLE** for a standalone, metadata-only change. For example, you can add a nullable
-column or set table properties without writing or removing data files.
+column, set table properties, or change clustering columns without writing or removing data files.
 `UpdateTableOperation::AlterTable` records `ALTER TABLE` as the operation.
 
 Use **SCHEMA EVOLUTION** to change the schema while writing or rewriting data files in the same
@@ -24,13 +25,14 @@ Pass it explicitly when you construct the builder. The table shows typical workf
 | Transaction Component | ALTER TABLE | SCHEMA EVOLUTION |
 |--------|------------------------|---------------------------------|
 | Operation | `UpdateTableOperation::AlterTable` | The data operation, such as `UpdateTableOperation::Write` |
-| Schema or property changes | At least one required | Optional, queued alongside the data operation |
+| Schema, property, or clustering changes | At least one required | Optional, queued alongside the data operation |
 | Data-file changes | None staged | Staged on the built transaction |
 | `data_change` constructor argument | `false` | `true` if records change; `false` otherwise |
 
-Both workflows use `UpdateTableTransactionBuilder`. You queue schema operations and property updates
-before `build()`; Kernel validates and applies them during `build()`. For schema evolution, you
-stage data-file changes on the returned `Transaction`, whose `WriteState` uses the evolved schema.
+Both workflows use `UpdateTableTransactionBuilder`. You queue schema operations, property updates,
+and clustering changes before `build()`; Kernel validates and applies them during `build()`. For
+schema evolution, you stage data-file changes on the returned `Transaction`, whose `WriteState` uses
+the evolved schema.
 
 `ALTER TABLE` requires `dataChange = false`. Kernel checks this at `build()` and retains a defensive
 check at `commit()`. Commit validation also rejects staged file additions, removals, and
@@ -137,9 +139,9 @@ let result = snapshot
     .commit(&engine)?;
 ```
 
-Building an `UpdateTableOperation::AlterTable` transaction without a schema operation or property
-update returns an error. The unified builder performs this check at runtime because other
-operations may combine schema evolution with data-file actions.
+Building an `UpdateTableOperation::AlterTable` transaction without a schema operation, property
+update, or clustering change returns an error. The unified builder performs this check at runtime
+because other operations may combine schema evolution with data-file actions.
 
 ## Setting table properties
 
@@ -203,6 +205,26 @@ let write_state = transaction.write_state()?;
 let write_context = write_state.write_context_builder().build()?;
 // Write files using the evolved schema, add their metadata, and commit.
 ```
+
+## Changing clustering columns
+
+Call `with_clustering_columns()` to replace a table's clustering columns. A standalone change uses
+`UpdateTableOperation::AlterTable` and needs no schema operation. The commit records the new
+columns in the `delta.clustering` domain metadata; Kernel does not recluster existing files.
+
+```rust,ignore
+let result = snapshot
+    .update_table(UpdateTableOperation::AlterTable, "my-app/1.0", /* data_change */ false)
+    .with_clustering_columns(vec![column_name!("city"), column_name!("name")])
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?;
+```
+
+An empty list clears the clustering columns. Unlike Spark's `ALTER TABLE ... CLUSTER BY NONE`,
+calling the method on an unclustered table, even with an empty list, enables clustering, and the
+commit adds any table features it requires. Partitioned tables cannot be clustered. See the
+[`with_clustering_columns` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/type.UpdateTableTransactionBuilder.html#method.with_clustering_columns)
+for the full contract.
 
 ## What's next
 
