@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::metadata_validation::validate_metadata_for_write;
 use crate::actions::Metadata;
 use crate::expressions::ColumnName;
-use crate::schema::{DataType, SchemaRef, StructType};
+use crate::schema::{SchemaRef, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, TableFeature, add_feature_to_lists, add_schema_required_features,
@@ -285,23 +285,22 @@ fn column_mapping_ids_at_path(
     exact: bool,
 ) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
-    let mut current = Some(schema);
-    for segment in path.path() {
-        let fields = current?;
-        let field = if exact {
-            fields.field(segment)?
-        } else {
-            fields
-                .fields()
-                .find(|field| field.name().eq_ignore_ascii_case(segment))?
-        };
-        ids.push(field.column_mapping_id()?);
-        current = match field.data_type() {
-            DataType::Struct(struct_type) => Some(struct_type),
-            _ => None,
-        };
-    }
-    Some(ids)
+    schema
+        .visit_fields_of_path_by(
+            path,
+            |fields, name| {
+                if exact {
+                    fields.field(name)
+                } else {
+                    fields
+                        .fields()
+                        .find(|field| field.name().eq_ignore_ascii_case(name))
+                }
+            },
+            |field| ids.push(field.column_mapping_id()),
+        )
+        .ok()?;
+    ids.into_iter().collect()
 }
 
 #[cfg(test)]
