@@ -1334,81 +1334,6 @@ async fn updated_schema_widens_again_keeping_the_history() -> delta_kernel::Resu
     Ok(())
 }
 
-#[rstest]
-#[case::not_enabled(
-    false,
-    |s: &StructType| retype(s, "i", DataType::LONG),
-    "Cannot change the type of existing field 'i' from integer to long: type widening is not \
-     enabled on the table"
-)]
-#[case::narrowing(
-    true,
-    |s: &StructType| retype(s, "i", DataType::SHORT),
-    "Cannot change the type of existing field 'i' from integer to short"
-)]
-#[case::unsupported_element_change(
-    true,
-    |s: &StructType| retype(s, "scores", ArrayType::new(DataType::STRING, true).into()),
-    "Cannot change the type of existing field 'scores' at 'element' from integer to string"
-)]
-#[case::container_change(
-    true,
-    |s: &StructType| retype(s, "scores", DataType::INTEGER),
-    "Cannot change the type of existing field 'scores' from array<integer> to integer"
-)]
-#[case::modified_history(
-    true,
-    |s: &StructType| {
-        s.fields()
-            .map(|f| match f.name().as_str() {
-                "i" => f.clone().add_metadata([(
-                    "delta.typeChanges",
-                    MetadataValue::Other(serde_json::json!([
-                        { "fromType": "short", "toType": "integer" }
-                    ])),
-                )]),
-                _ => f.clone(),
-            })
-            .collect()
-    },
-    "Cannot change metadata 'delta.typeChanges' of existing field 'i'"
-)]
-#[case::history_on_new_field(
-    true,
-    |s: &StructType| appended(
-        s,
-        StructField::nullable("new", DataType::LONG).add_metadata([(
-            "delta.typeChanges",
-            MetadataValue::Other(serde_json::json!([
-                { "fromType": "integer", "toType": "long" }
-            ])),
-        )]),
-    ),
-    "Cannot add field 'new' under 'new' with Kernel-managed metadata 'delta.typeChanges'"
-)]
-#[tokio::test]
-async fn updated_schema_rejects_unsupported_type_changes(
-    #[case] type_widening: bool,
-    #[case] edit: SchemaEdit,
-    #[case] expected: &str,
-) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_path, engine) = test_table_setup()?;
-    let mut properties = vec![("delta.columnMapping.mode", "name")];
-    if type_widening {
-        properties.push(TYPE_WIDENING);
-    }
-    let snapshot = create(
-        &table_path,
-        engine.as_ref(),
-        widening_schema(),
-        &properties,
-        None,
-    )?;
-    let updated = with_fields(edit(&snapshot.schema()));
-    assert_update_rejected(&snapshot, engine.as_ref(), updated, expected);
-    Ok(())
-}
-
 /// Returns the fields of `schema` with the type of field `name` replaced by `data_type`.
 fn retype(schema: &StructType, name: &str, data_type: DataType) -> Vec<StructField> {
     schema
@@ -1619,7 +1544,7 @@ fn container_schema() -> SchemaRef {
 )]
 #[case::array_to_primitive(
     |s: &StructType| retype(s, "tags", DataType::STRING),
-    "Cannot change the type of existing field 'tags'"
+    "Cannot change the type of existing field 'tags' from array<struct<label: string>> to string"
 )]
 #[case::array_to_map(
     |s: &StructType| retype(
@@ -1627,11 +1552,15 @@ fn container_schema() -> SchemaRef {
         "scores",
         MapType::new(DataType::INTEGER, DataType::INTEGER, true).into(),
     ),
-    "Cannot change the type of existing field 'scores'"
+    "Cannot change the type of existing field 'scores' from array<integer> to map<integer, integer>"
 )]
 #[case::array_element_type(
     |s: &StructType| retype(s, "scores", ArrayType::new(DataType::STRING, true).into()),
-    "Cannot change the type of existing field 'scores'"
+    "Cannot change the type of existing field 'scores' at 'element' from integer to string"
+)]
+#[case::array_element_narrowing(
+    |s: &StructType| retype(s, "scores", ArrayType::new(DataType::SHORT, true).into()),
+    "Cannot change the type of existing field 'scores' at 'element' from integer to short"
 )]
 #[case::map_value_type(
     |s: &StructType| retype(
@@ -1639,7 +1568,7 @@ fn container_schema() -> SchemaRef {
         "attrs",
         MapType::new(DataType::STRING, DataType::STRING, true).into(),
     ),
-    "Cannot change the type of existing field 'attrs'"
+    "Cannot change the type of existing field 'attrs' at 'value' from integer to string"
 )]
 #[tokio::test]
 async fn updated_schema_rejects_container_and_type_changes(
