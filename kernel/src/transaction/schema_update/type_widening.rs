@@ -4,38 +4,14 @@
 //! Mirrors Delta Kernel Java's `TypeWideningChecker.isWideningSupported` and the type-change
 //! bookkeeping in `SchemaUtils.computeSchemaChangesById`.
 
-use std::collections::HashMap;
-
 use serde_json::Value;
 
 use crate::schema::{
-    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
-    StructType,
+    ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField, StructType,
 };
 use crate::table_features::is_iceberg_allowed_type_change;
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
-
-/// Validates the type of every field of `schema` whose column-mapping ID appears in
-/// `current_fields`, and returns `schema` with each field's type-change history up to date.
-///
-/// A retained field inherits the `delta.typeChanges` history of its current version when it
-/// omits the key, and must not alter it otherwise. A primitive type of the field, or of an array
-/// element or map key or value inside it, may only change by a widening the Delta protocol
-/// supports, and only when `widening` permits type changes. Each such change is appended to the
-/// history, with a `fieldPath` for changes inside an array or map. Nested struct fields carry their
-/// own history.
-pub(super) fn apply_type_changes(
-    current_fields: &HashMap<i64, &StructField>,
-    schema: &StructType,
-    widening: AllowedTypeWidening,
-) -> KernelResult<StructType> {
-    TypeChangeRecorder {
-        current_fields,
-        widening,
-    }
-    .apply_to_struct(schema, &[])
-}
 
 /// The type changes a table permits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,11 +70,6 @@ pub(super) fn validate_partition_column_type_changes<'a>(
     Ok(())
 }
 
-struct TypeChangeRecorder<'a> {
-    current_fields: &'a HashMap<i64, &'a StructField>,
-    widening: AllowedTypeWidening,
-}
-
 /// A type change recorded in `delta.typeChanges`.
 struct TypeChange {
     from_type: DataType,
@@ -107,114 +78,77 @@ struct TypeChange {
     field_path: Option<String>,
 }
 
-impl TypeChangeRecorder<'_> {
-    fn apply_to_struct(&self, schema: &StructType, parent: &[&str]) -> KernelResult<StructType> {
-        let fields = schema
-            .fields()
-            .map(|field| self.apply_to_field(field, parent))
-            .collect::<KernelResult<Vec<_>>>()?;
-        StructType::try_new(fields)
-    }
-
-    fn apply_to_field(&self, field: &StructField, parent: &[&str]) -> KernelResult<StructField> {
-        let path = [parent, &[field.name().as_str()]].concat();
-        let mut field = field.clone();
-        if let Some(current) = field
-            .column_mapping_id()
-            .and_then(|id| self.current_fields.get(&id))
-        {
-            self.record_type_changes(current, &mut field, &path.join("."))?;
-        }
-        field.data_type = self.apply_to_type(&field.data_type, &path)?;
-        Ok(field)
-    }
-
-    fn apply_to_type(&self, data_type: &DataType, path: &[&str]) -> KernelResult<DataType> {
-        Ok(match data_type {
-            DataType::Struct(struct_type) => self.apply_to_struct(struct_type, path)?.into(),
-            DataType::Array(array_type) => ArrayType::new(
-                self.apply_to_type(array_type.element_type(), &[path, &["element"]].concat())?,
-                array_type.contains_null(),
-            )
-            .into(),
-            DataType::Map(map_type) => MapType::new(
-                self.apply_to_type(map_type.key_type(), &[path, &["key"]].concat())?,
-                self.apply_to_type(map_type.value_type(), &[path, &["value"]].concat())?,
-                map_type.value_contains_null(),
-            )
-            .into(),
-            other => other.clone(),
-        })
-    }
-
-    /// Validates the type change from `current` to `field` and updates the history of `field`.
-    fn record_type_changes(
-        &self,
-        current: &StructField,
-        field: &mut StructField,
-        path: &str,
-    ) -> KernelResult<()> {
-        let key = ColumnMetadataKey::TypeChanges.as_ref();
-        match (current.metadata.get(key), field.metadata.get(key)) {
-            // Schemas built by the caller may omit the history; the protocol requires keeping it.
-            (Some(history), None) => {
-                field.metadata.insert(key.into(), history.clone());
-            }
-            (current_history, history) if current_history != history => {
-                return Err(KernelError::schema(format!(
-                    "Cannot change metadata '{key}' of existing field '{path}'"
-                )));
-            }
-            _ => {}
-        }
-
-        let mut changes = Vec::new();
-        collect_type_changes(
-            current.data_type(),
-            field.data_type(),
-            &mut Vec::new(),
-            path,
-            &mut changes,
-        )?;
-        if let Some(change) = changes.iter().find(|change| {
-            self.widening == AllowedTypeWidening::IcebergV2
-                && !is_iceberg_allowed_type_change(&change.from_type, &change.to_type)
-        }) {
+/// Validates the type change from `current` to its retained copy `field` and appends each change
+/// to the `delta.typeChanges` history of `field`.
+///
+/// `field` must carry the history of `current` unchanged; a caller that omits it inherits it in
+/// `assign_field_identities`. A primitive type of the field, or of an array element or map key or
+/// value inside it, may only change by a widening the Delta protocol supports, and only when
+/// `widening` permits it. Each change is recorded with a `fieldPath` when it is inside an array or
+/// map. Nested struct fields carry their own history.
+pub(super) fn record_type_changes(
+    current: &StructField,
+    field: &mut StructField,
+    path: &str,
+    widening: AllowedTypeWidening,
+) -> KernelResult<()> {
+    let key = ColumnMetadataKey::TypeChanges.as_ref();
+    require!(
+        current.metadata.get(key) == field.metadata.get(key),
+        KernelError::schema(format!(
+            "Cannot change metadata '{key}' of existing field '{path}'"
+        ))
+    );
+    let mut changes = Vec::new();
+    collect_type_changes(
+        current.data_type(),
+        field.data_type(),
+        &mut Vec::new(),
+        path,
+        &mut changes,
+    )?;
+    let Some(first) = changes.first() else {
+        return Ok(());
+    };
+    match widening {
+        AllowedTypeWidening::Disabled => {
             return Err(KernelError::schema(format!(
-                "Cannot change the type of existing field '{path}' from {} to {}: tables that \
-                 support icebergCompatV1 or V2, or enable icebergCompatV3, only allow type \
-                 changes that Iceberg V2 supports",
-                change.from_type, change.to_type
-            )));
-        }
-        let Some(first) = changes.first() else {
-            return Ok(());
-        };
-        require!(
-            self.widening != AllowedTypeWidening::Disabled,
-            KernelError::schema(format!(
                 "Cannot change the type of existing field '{path}' from {} to {}: type widening \
                  is not enabled on the table",
                 first.from_type, first.to_type
-            ))
-        );
-        let mut history = match field.metadata.get(key) {
-            None => Vec::new(),
-            Some(MetadataValue::Other(Value::Array(history))) => history.clone(),
-            Some(other) => {
+            )));
+        }
+        AllowedTypeWidening::IcebergV2 => {
+            if let Some(change) = changes
+                .iter()
+                .find(|change| !is_iceberg_allowed_type_change(&change.from_type, &change.to_type))
+            {
                 return Err(KernelError::schema(format!(
-                    "Field '{path}' has a non-array `{key}` annotation: {other}"
+                    "Cannot change the type of existing field '{path}' from {} to {}: tables that \
+                     support icebergCompatV1 or V2, or enable icebergCompatV3, only allow type \
+                     changes that Iceberg V2 supports",
+                    change.from_type, change.to_type
                 )));
             }
-        };
-        for change in changes {
-            history.push(change.into_json()?);
         }
-        field
-            .metadata
-            .insert(key.into(), MetadataValue::Other(Value::Array(history)));
-        Ok(())
+        AllowedTypeWidening::Delta => {}
     }
+    let mut history = match field.metadata.get(key) {
+        None => Vec::new(),
+        Some(MetadataValue::Other(Value::Array(history))) => history.clone(),
+        Some(other) => {
+            return Err(KernelError::schema(format!(
+                "Field '{path}' has a non-array `{key}` annotation: {other}"
+            )));
+        }
+    };
+    for change in changes {
+        history.push(change.into_json()?);
+    }
+    field
+        .metadata
+        .insert(key.into(), MetadataValue::Other(Value::Array(history)));
+    Ok(())
 }
 
 impl TypeChange {
@@ -289,6 +223,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::schema::{ArrayType, MapType};
 
     #[rstest]
     #[case::top_level(

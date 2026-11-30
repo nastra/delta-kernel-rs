@@ -34,7 +34,7 @@ mod type_widening;
 ///
 /// Supported changes are nullable field additions, drops, renames, reordering within a struct,
 /// non-protocol metadata changes such as comments, nullability relaxation, and type widening (see
-/// [`type_widening::apply_type_changes`]). Existing fields keep their column-mapping IDs and
+/// [`type_widening::record_type_changes`]). Existing fields keep their column-mapping IDs and
 /// physical names; new fields get fresh IDs above `delta.columnMapping.maxColumnId`. The property
 /// never decreases and is also raised when it is below the largest ID in the current schema.
 ///
@@ -92,11 +92,12 @@ pub(crate) fn evolve_metadata_to_schema(
     for_each_struct_field(schema, |field| {
         reject_caller_assigned_column_mapping_metadata(field, &current_fields)
     })?;
-    let schema = assign_field_identities(schema, &current_fields, &mut max_column_id)?;
-    let schema = type_widening::apply_type_changes(
+    let schema = assign_field_identities(
+        schema,
         &current_fields,
-        &schema,
+        &mut max_column_id,
         allowed_type_widening(table_config),
+        &[],
     )?;
     let diff = SchemaDiff::new(&current_schema, &schema)
         .map_err(|e| KernelError::schema(format!("Invalid schema update: {e}")))?;
@@ -239,12 +240,14 @@ fn reject_caller_assigned_column_mapping_metadata(
 /// field's Parquet field ids and nested column-mapping ids, so a caller's copy can neither drop nor
 /// change them. A retained field that omits its `delta.typeChanges` history keeps the current one:
 /// the protocol requires writers to preserve it, and a caller-built schema may not carry it. A
-/// history that differs from the current one is rejected by
-/// [`type_widening::apply_type_changes`].
+/// history that differs from the current one is rejected, and each type change of a retained field
+/// is validated and recorded by [`type_widening::record_type_changes`].
 fn assign_field_identities(
     schema: &StructType,
     current_fields: &HashMap<i64, &StructField>,
     max_column_id: &mut i64,
+    widening: AllowedTypeWidening,
+    parent: &[&str],
 ) -> KernelResult<StructType> {
     let fields = schema
         .fields()
@@ -254,12 +257,19 @@ fn assign_field_identities(
             let Some(id) = field.column_mapping_id() else {
                 return try_assign_flat_column_mapping_info(field, max_column_id);
             };
+            let path = [parent, &[field.name().as_str()]].concat();
             let mut field = field.clone();
             if let Some(current) = current_fields.get(&id) {
                 inherit_kernel_managed_metadata(&mut field, current);
+                type_widening::record_type_changes(current, &mut field, &path.join("."), widening)?;
             }
-            field.data_type =
-                assign_identities_in_type(&field.data_type, current_fields, max_column_id)?;
+            field.data_type = assign_identities_in_type(
+                &field.data_type,
+                current_fields,
+                max_column_id,
+                widening,
+                &path,
+            )?;
             Ok(field)
         })
         .collect::<KernelResult<Vec<_>>>()?;
@@ -270,19 +280,26 @@ fn assign_identities_in_type(
     data_type: &DataType,
     current_fields: &HashMap<i64, &StructField>,
     max_column_id: &mut i64,
+    widening: AllowedTypeWidening,
+    path: &[&str],
 ) -> KernelResult<DataType> {
+    let mut assign = |data_type: &DataType, segment: &str| {
+        let path = [path, &[segment]].concat();
+        assign_identities_in_type(data_type, current_fields, max_column_id, widening, &path)
+    };
     Ok(match data_type {
         DataType::Struct(struct_type) => {
-            assign_field_identities(struct_type, current_fields, max_column_id)?.into()
+            assign_field_identities(struct_type, current_fields, max_column_id, widening, path)?
+                .into()
         }
         DataType::Array(array_type) => ArrayType::new(
-            assign_identities_in_type(array_type.element_type(), current_fields, max_column_id)?,
+            assign(array_type.element_type(), "element")?,
             array_type.contains_null(),
         )
         .into(),
         DataType::Map(map_type) => MapType::new(
-            assign_identities_in_type(map_type.key_type(), current_fields, max_column_id)?,
-            assign_identities_in_type(map_type.value_type(), current_fields, max_column_id)?,
+            assign(map_type.key_type(), "key")?,
+            assign(map_type.value_type(), "value")?,
             map_type.value_contains_null(),
         )
         .into(),
@@ -394,7 +411,7 @@ fn validate_field_update(update: &FieldUpdate) -> KernelResult<()> {
                     "Cannot tighten the nullability of existing field '{path}'"
                 )));
             }
-            // Validated and recorded by `type_widening::apply_type_changes`.
+            // Validated and recorded by `type_widening::record_type_changes`.
             FieldChangeType::TypeChanged => {}
             FieldChangeType::MetadataChanged => validate_metadata_change(update)?,
             FieldChangeType::Moved { from } => {
@@ -418,7 +435,7 @@ fn validate_metadata_change(update: &FieldUpdate) -> KernelResult<()> {
         .keys()
         .chain(after.keys())
         .filter(|key| before.get(*key) != after.get(*key))
-        // The type-change history is validated by `type_widening::apply_type_changes`.
+        // The type-change history is validated by `type_widening::record_type_changes`.
         .filter(|key| key.as_str() != ColumnMetadataKey::TypeChanges.as_ref())
         .find(|key| is_protocol_metadata_key(key.as_str()));
     match changed_key {
