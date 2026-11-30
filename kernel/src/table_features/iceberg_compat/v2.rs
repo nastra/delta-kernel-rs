@@ -4,12 +4,12 @@ use super::{
     IcebergCompatCheck, IcebergCompatValidator, IcebergCompatVersion, check_no_legacy_nested_ids,
     check_only_supported_types,
 };
-use crate::KernelResult;
 use crate::schema::DataType;
 use crate::schema::PrimitiveType::*;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transforms::SchemaTransform as _;
+use crate::{KernelError, KernelResult};
 
 /// V2 invariants paired with the version constant. Fed to
 /// [`super::validate_iceberg_compat_if_needed`].
@@ -23,6 +23,23 @@ const V2_CHECKS: &[IcebergCompatCheck] = &[
     IcebergCompatCheck::always(check_no_legacy_nested_ids),
     IcebergCompatCheck::write_only(iceberg_compat_v2_type_changes_validation),
 ];
+
+/// Rejects an `icebergCompatV2` table whose protocol supports `deletionVectors`, even when
+/// `delta.enableDeletionVectors` is not `true`. This is stricter than the protocol, which only
+/// requires deletion vectors to be inactive: files written while deletion vectors were enabled may
+/// still carry them.
+pub(crate) fn check_no_deletion_vectors_support(tc: &TableConfiguration) -> KernelResult<()> {
+    if tc.is_feature_enabled(&TableFeature::IcebergCompatV2)
+        && tc.is_feature_supported(&TableFeature::DeletionVectors)
+    {
+        return Err(KernelError::unsupported(format!(
+            "Table features [{}] are incompatible with {}.",
+            TableFeature::DeletionVectors,
+            TableFeature::IcebergCompatV2
+        )));
+    }
+    Ok(())
+}
 
 fn is_v2_supported_type(dt: &DataType) -> bool {
     matches!(
@@ -65,9 +82,7 @@ fn check_v2_supported_types(tc: &TableConfiguration) -> KernelResult<()> {
 /// Returns an error if `delta.typeChanges` metadata is malformed, or if any recorded type change
 /// is outside Iceberg V2's allowed widening list.
 fn iceberg_compat_v2_type_changes_validation(tc: &TableConfiguration) -> KernelResult<()> {
-    if !tc.is_feature_supported(&TableFeature::TypeWidening)
-        && !tc.is_feature_supported(&TableFeature::TypeWideningPreview)
-    {
+    if !tc.is_feature_supported_in_any_form(&TableFeature::TypeWidening) {
         return Ok(());
     }
 

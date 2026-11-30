@@ -830,6 +830,51 @@ async fn add_column_upgrades_protocol_for_type_feature(
     Ok(())
 }
 
+/// The post-commit snapshot, a checkpoint written from it, and a reload must all carry the upgraded
+/// protocol, while time travel to the version before the upgrade must not.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protocol_upgrade_survives_post_commit_snapshot_checkpoint_and_time_travel(
+    #[values(false, true)] checkpoint: bool,
+) -> delta_kernel::Result<()> {
+    let feature = TableFeature::TimestampWithoutTimezone;
+    let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    let post_commit = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("added", DataType::TIMESTAMP_NTZ))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    assert!(
+        post_commit
+            .table_configuration()
+            .is_feature_supported(&feature)
+    );
+    let post_commit = if checkpoint {
+        post_commit.checkpoint(engine.as_ref(), None)?.1
+    } else {
+        post_commit
+    };
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_configuration().protocol(),
+        post_commit.table_configuration().protocol()
+    );
+    let original = Snapshot::builder_for(&table_path)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    assert!(
+        !original
+            .table_configuration()
+            .is_feature_supported(&feature)
+    );
+    Ok(())
+}
+
 /// Back-to-back alters with a checkpoint in between, then a write against the evolved schema.
 /// Exercises: create (v0) → alter add A (v1) → checkpoint at v1 → alter add B (v2) → write
 /// row with values in both new columns (v3) → reload. The reload must rebuild the snapshot
@@ -2256,5 +2301,96 @@ async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<(
         .build(engine.as_ref(), committer());
 
     assert_result_error_with_message(result, "Unsetting 'delta.' table properties");
+    Ok(())
+}
+
+// ============================================================================
+// Property-only ALTER TABLE validates the whole final table configuration
+// ============================================================================
+
+#[rstest]
+#[case::row_tracking_without_names(
+    r#"{"delta.enableRowTracking":"true"}"#,
+    Some("Row tracking is enabled but the materialized column name")
+)]
+#[case::names_without_row_tracking(
+    r#"{"delta.rowTracking.materializedRowIdColumnName":"_row_id","delta.rowTracking.materializedRowCommitVersionColumnName":"_row_commit_version"}"#,
+    None
+)]
+#[case::name_conflicting_with_column_without_row_tracking(
+    r#"{"delta.rowTracking.materializedRowIdColumnName":"id"}"#,
+    Some("is reserved for internal use")
+)]
+#[tokio::test]
+async fn property_only_alter_validates_row_tracking_configuration(
+    #[case] configuration: &str,
+    #[case] expected_error: Option<&str>,
+) -> delta_kernel::Result<()> {
+    let (store, engine, table_url) = engine_store_setup("alter_row_tracking_names", None);
+    let schema =
+        serde_json::to_string(&serde_json::to_string(simple_schema().as_ref()).unwrap()).unwrap();
+    // v0 written directly: CREATE TABLE always fills both materialized names.
+    let v0 = format!(
+        r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["rowTracking","domainMetadata"]}}}}
+{{"metaData":{{"id":"alter-row-tracking","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema},"partitionColumns":[],"configuration":{configuration},"createdTime":1700000000000}}}}
+"#
+    );
+    add_commit(table_url.as_str(), store.as_ref(), 0, v0)
+        .await
+        .unwrap();
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(&engine, committer());
+
+    match expected_error {
+        Some(expected) => {
+            assert_result_error_with_message(result, expected);
+            let reloaded = Snapshot::builder_for(table_url).build(&engine)?;
+            assert_eq!(reloaded.version(), 0);
+        }
+        None => {
+            result?.commit(&engine)?.unwrap_committed();
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn property_only_alter_on_iceberg_compat_v2_table_keeps_protocol_and_nested_ids()
+-> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("arr", ArrayType::new(DataType::INTEGER, true)),
+        StructField::nullable("m", MapType::new(DataType::STRING, DataType::INTEGER, true)),
+    ])?);
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.enableIcebergCompatV2", "true")],
+    )?;
+
+    let post_commit = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.checkpointInterval", "5")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    assert!(read_actions_from_commit(post_commit.table_root(), 1, "protocol")?.is_empty());
+    assert_eq!(
+        post_commit.table_configuration().protocol(),
+        snapshot.table_configuration().protocol()
+    );
+    assert_eq!(post_commit.schema(), snapshot.schema());
+    assert_eq!(
+        post_commit.table_properties().column_mapping_max_column_id,
+        snapshot.table_properties().column_mapping_max_column_id
+    );
     Ok(())
 }

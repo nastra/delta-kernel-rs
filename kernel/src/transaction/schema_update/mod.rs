@@ -5,9 +5,8 @@
 //! physical names of the fields it keeps (as returned by
 //! [`Snapshot::schema`](crate::Snapshot::schema)). Fields without column-mapping metadata are new
 //! and receive fresh identities; Kernel never accepts a caller-chosen identity for a new field.
-//! This mirrors Delta Kernel Java's `SchemaUtils.validateUpdatedSchemaAndGetUpdatedSchema`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use self::type_widening::AllowedTypeWidening;
@@ -15,30 +14,29 @@ use crate::actions::Metadata;
 use crate::expressions::ColumnName;
 use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
-use crate::schema::{
-    ArrayType, ColumnMetadataKey, DataType, MapType, SchemaRef, StructField, StructType,
-};
+use crate::schema::{ArrayType, ColumnMetadataKey, DataType, MapType, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
+    ColumnMappingMode, TableFeature, max_column_id_seed, missing_max_column_id,
     physical_to_logical_column_name_and_type, try_assign_flat_column_mapping_info,
-    validate_column_mapping_id,
+    validate_max_column_id_property,
 };
-use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
-use crate::transaction::schema_evolution::reject_generated_or_identity_metadata;
+use crate::transaction::schema_evolution::{
+    metadata_with_schema, reject_generated_or_identity_metadata, reject_metadata_columns,
+};
 use crate::transforms::{SchemaTransform, transform_output_type};
-use crate::utils::{FoldWithOption as _, require};
+use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
 mod type_widening;
 
-/// Replaces the table schema with `schema` and returns the evolved metadata and logical schema.
+/// Replaces the table schema with `schema` and returns the evolved metadata.
 ///
 /// Supported changes are nullable field additions, drops, renames, reordering within a struct,
 /// non-protocol metadata changes such as comments, nullability relaxation, and type widening (see
-/// [`type_widening::apply_type_changes`]). Existing fields
-/// keep their column-mapping IDs and physical names; new fields get fresh ones and advance
-/// `delta.columnMapping.maxColumnId`, which never decreases.
+/// [`type_widening::apply_type_changes`]). Existing fields keep their column-mapping IDs and
+/// physical names; new fields get fresh IDs above `delta.columnMapping.maxColumnId`. The property
+/// never decreases and is also raised when it is below the largest ID in the current schema.
 ///
 /// The result is not validated against the table protocol; callers derive any required protocol
 /// features and validate the final table configuration.
@@ -50,7 +48,7 @@ mod type_widening;
 pub(crate) fn evolve_metadata_to_schema(
     table_config: &TableConfiguration,
     schema: &StructType,
-) -> KernelResult<(Metadata, SchemaRef)> {
+) -> KernelResult<Metadata> {
     let column_mapping_mode = table_config.column_mapping_mode();
     // Without column mapping, fields have no stable identity across renames and drops.
     require!(
@@ -59,28 +57,24 @@ pub(crate) fn evolve_metadata_to_schema(
             "Updating the table schema requires column mapping to be enabled on the table"
         )
     );
+    // CHECK constraints name columns in SQL by logical name, so a rename or drop could leave a
+    // constraint on a missing column, or bind it to a re-added column of the same name.
+    require!(
+        !table_config.has_check_constraints(),
+        KernelError::unsupported(
+            "Updating the table schema is not supported on tables with CHECK constraints"
+        )
+    );
     let current_schema = table_config.logical_schema();
     let configured_max_column_id = table_config
         .table_properties()
         .column_mapping_max_column_id
-        .ok_or_else(|| {
-            KernelError::invalid_protocol(
-                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in \
-                 table properties",
-            )
-        })?;
-    validate_column_mapping_id(configured_max_column_id).map_err(|e| {
-        KernelError::invalid_protocol(format!(
-            "Table property `delta.columnMapping.maxColumnId`: {e}"
-        ))
-    })?;
-    // IDs up to this value may belong to existing or dropped fields. Take the schema's max too in
-    // case a non-conforming writer left the property stale.
-    let mut max_column_id =
-        configured_max_column_id.max(find_max_column_id_in_schema(&current_schema).unwrap_or(0));
+        .ok_or_else(missing_max_column_id)?;
+    validate_max_column_id_property(configured_max_column_id)?;
+    let mut max_column_id = max_column_id_seed(configured_max_column_id, &current_schema);
 
-    // Like Java's `SchemaUtils.validateSchema`: dropping every column would leave a table that can
-    // no longer be scanned, and re-added columns get fresh identities, so the data would be lost.
+    // Dropping every column would leave a table that can no longer be scanned, and re-added columns
+    // get fresh identities, so the data would be lost.
     require!(
         schema.fields().next().is_some(),
         KernelError::schema(
@@ -88,32 +82,17 @@ pub(crate) fn evolve_metadata_to_schema(
         )
     );
     for field in schema.fields() {
-        require!(
-            !field.is_metadata_column(),
-            KernelError::schema(format!(
-                "Cannot update the schema: '{}' is a metadata column, which is not allowed in a \
-                 table schema",
-                field.name()
-            ))
-        );
-        StructType::ensure_no_metadata_columns_in_field(field)?;
+        reject_metadata_columns(field)?;
     }
-    let mut current_ids = HashSet::new();
-    for_each_struct_field(&current_schema, |field| {
-        current_ids.extend(field.column_mapping_id());
-        Ok(())
-    })?;
-    for_each_struct_field(schema, |field| {
-        reject_caller_assigned_column_mapping_metadata(field, &current_ids)
-    })?;
-
-    let schema = assign_new_field_identities(schema, &mut max_column_id)?;
     let mut current_fields = HashMap::new();
     for_each_struct_field(&current_schema, |field| {
         current_fields.extend(field.column_mapping_id().map(|id| (id, field)));
         Ok(())
     })?;
-    let schema = inherit_kernel_managed_metadata(&schema, &current_fields)?;
+    for_each_struct_field(schema, |field| {
+        reject_caller_assigned_column_mapping_metadata(field, &current_fields)
+    })?;
+    let schema = assign_field_identities(schema, &current_fields, &mut max_column_id)?;
     let schema = type_widening::apply_type_changes(
         &current_fields,
         &schema,
@@ -121,11 +100,12 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
     let diff = SchemaDiff::new(&current_schema, &schema)
         .map_err(|e| KernelError::schema(format!("Invalid schema update: {e}")))?;
-    for added in &diff.added_fields {
-        validate_added_field(added)?;
-    }
+    // Updates first: a field moved into an added struct is reported as a move, not as an addition.
     for update in &diff.updated_fields {
         validate_field_update(update)?;
+    }
+    for added in &diff.added_fields {
+        validate_added_field(added)?;
     }
     validate_partition_columns_unchanged(table_config.metadata(), &current_schema, &schema)?;
     type_widening::validate_partition_column_type_changes(
@@ -135,7 +115,7 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
     // Property updates cannot enable change data feed on an existing table, so the read
     // configuration decides the reserved-name check. The `delta.dataSkippingStatsColumns` check
-    // runs on the final configuration in the builder, see `validate_stats_columns_unchanged`.
+    // runs on the final configuration in the builder, see `validate_schema_references_retained`.
     validate_schema(
         &schema,
         column_mapping_mode,
@@ -143,15 +123,7 @@ pub(crate) fn evolve_metadata_to_schema(
     )?;
 
     let new_max_column_id = (max_column_id > configured_max_column_id).then_some(max_column_id);
-    let schema = Arc::new(schema);
-    let metadata = table_config
-        .metadata()
-        .clone()
-        .with_schema(schema.clone())?
-        .fold_with(new_max_column_id, |metadata, id| {
-            metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
-        });
-    Ok((metadata, schema))
+    metadata_with_schema(table_config, Arc::new(schema), new_max_column_id)
 }
 
 /// Returns the type changes `table_config` permits.
@@ -175,12 +147,34 @@ fn allowed_type_widening(table_config: &TableConfiguration) -> AllowedTypeWideni
     }
 }
 
-/// Rejects an updated table configuration whose schema no longer contains every clustering column.
+/// Rejects a schema change after which a column reference of the final table configuration no
+/// longer resolves to the same field.
 ///
 /// `physical_clustering_columns` are the clustering columns in effect after the transaction, by
 /// physical name. Renaming a clustering column keeps its physical name and therefore its
 /// clustering reference; dropping it would leave a dangling reference.
-pub(crate) fn validate_clustering_columns_retained(
+/// `delta.dataSkippingStatsColumns` names columns by logical path, so its entries must not be
+/// dropped or renamed.
+pub(crate) fn validate_schema_references_retained(
+    read_config: &TableConfiguration,
+    final_config: &TableConfiguration,
+    physical_clustering_columns: Option<&[ColumnName]>,
+) -> KernelResult<()> {
+    if let Some(columns) = physical_clustering_columns {
+        validate_clustering_columns_retained(read_config, final_config, columns)?;
+    }
+    if let Some(columns) = &final_config.table_properties().data_skipping_stats_columns {
+        validate_stats_columns_unchanged(
+            columns,
+            &read_config.logical_schema(),
+            &final_config.logical_schema(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Rejects an updated table configuration whose schema no longer contains every clustering column.
+fn validate_clustering_columns_retained(
     read_config: &TableConfiguration,
     updated_config: &TableConfiguration,
     physical_clustering_columns: &[ColumnName],
@@ -211,12 +205,12 @@ pub(crate) fn validate_clustering_columns_retained(
 /// a field dropped earlier, whose values existing data files still contain.
 fn reject_caller_assigned_column_mapping_metadata(
     field: &StructField,
-    current_ids: &HashSet<i64>,
+    current_fields: &HashMap<i64, &StructField>,
 ) -> KernelResult<()> {
     let annotations = field.validate_and_extract_existing_column_mapping_annotations()?;
     match (annotations.id, annotations.physical_name) {
         (None, None) => Ok(()),
-        (Some(id), Some(_)) if current_ids.contains(&id) => Ok(()),
+        (Some(id), Some(_)) if current_fields.contains_key(&id) => Ok(()),
         (Some(id), Some(_)) => Err(KernelError::schema(format!(
             "Field '{}' has column mapping id {id}, which does not belong to an existing field. \
              Omit column mapping metadata from new fields; Kernel assigns it",
@@ -231,42 +225,58 @@ fn reject_caller_assigned_column_mapping_metadata(
     }
 }
 
-/// Assigns a fresh column-mapping ID and physical name to every field without one, advancing
-/// `max_column_id`. Fields that keep their identity are left unchanged.
-fn assign_new_field_identities(
+/// Returns `schema` with the column-mapping identities and Kernel-maintained metadata of every
+/// field.
+///
+/// A field without a column-mapping ID is new: it and its nested fields get fresh IDs and physical
+/// names, advancing `max_column_id`. A retained field keeps its identity and takes the current
+/// field's Parquet field ids and nested column-mapping ids, so a caller's copy can neither drop nor
+/// change them. A retained field that omits its `delta.typeChanges` history keeps the current one:
+/// the protocol requires writers to preserve it, and a caller-built schema may not carry it. A
+/// history that differs from the current one is rejected by
+/// [`type_widening::apply_type_changes`].
+fn assign_field_identities(
     schema: &StructType,
+    current_fields: &HashMap<i64, &StructField>,
     max_column_id: &mut i64,
 ) -> KernelResult<StructType> {
     let fields = schema
         .fields()
         .map(|field| {
-            if field.column_mapping_id().is_none() {
+            // Retained fields skip `try_assign_flat_column_mapping_info`, which rejects the
+            // Kernel-maintained nested ids they may carry.
+            let Some(id) = field.column_mapping_id() else {
                 return try_assign_flat_column_mapping_info(field, max_column_id);
-            }
+            };
             let mut field = field.clone();
-            field.data_type = assign_new_identities_in_type(&field.data_type, max_column_id)?;
+            if let Some(current) = current_fields.get(&id) {
+                inherit_kernel_managed_metadata(&mut field, current);
+            }
+            field.data_type =
+                assign_identities_in_type(&field.data_type, current_fields, max_column_id)?;
             Ok(field)
         })
         .collect::<KernelResult<Vec<_>>>()?;
     StructType::try_new(fields)
 }
 
-fn assign_new_identities_in_type(
+fn assign_identities_in_type(
     data_type: &DataType,
+    current_fields: &HashMap<i64, &StructField>,
     max_column_id: &mut i64,
 ) -> KernelResult<DataType> {
     Ok(match data_type {
         DataType::Struct(struct_type) => {
-            assign_new_field_identities(struct_type, max_column_id)?.into()
+            assign_field_identities(struct_type, current_fields, max_column_id)?.into()
         }
         DataType::Array(array_type) => ArrayType::new(
-            assign_new_identities_in_type(array_type.element_type(), max_column_id)?,
+            assign_identities_in_type(array_type.element_type(), current_fields, max_column_id)?,
             array_type.contains_null(),
         )
         .into(),
         DataType::Map(map_type) => MapType::new(
-            assign_new_identities_in_type(map_type.key_type(), max_column_id)?,
-            assign_new_identities_in_type(map_type.value_type(), max_column_id)?,
+            assign_identities_in_type(map_type.key_type(), current_fields, max_column_id)?,
+            assign_identities_in_type(map_type.value_type(), current_fields, max_column_id)?,
             map_type.value_contains_null(),
         )
         .into(),
@@ -280,61 +290,25 @@ fn is_kernel_maintained_id_key(key: &str) -> bool {
     key.starts_with("parquet.field.") || key == ColumnMetadataKey::ColumnMappingNestedIds.as_ref()
 }
 
-/// Carries the Parquet field ids and nested column-mapping ids of each retained field over from the
-/// current schema, so a caller's copy can neither drop nor change them. The `delta.typeChanges`
-/// history is handled by [`type_widening::apply_type_changes`].
-fn inherit_kernel_managed_metadata(
-    schema: &StructType,
-    current_fields: &HashMap<i64, &StructField>,
-) -> KernelResult<StructType> {
-    let fields = schema
-        .fields()
-        .map(|field| {
-            let mut field = field.clone();
-            if let Some(current) = field
-                .column_mapping_id()
-                .and_then(|id| current_fields.get(&id))
-            {
-                field
-                    .metadata
-                    .retain(|key, _| !is_kernel_maintained_id_key(key.as_str()));
-                field.metadata.extend(
-                    current
-                        .metadata
-                        .iter()
-                        .filter(|(key, _)| is_kernel_maintained_id_key(key.as_str()))
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                );
-            }
-            field.data_type =
-                inherit_kernel_managed_metadata_in_type(&field.data_type, current_fields)?;
-            Ok(field)
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-    StructType::try_new(fields)
-}
-
-fn inherit_kernel_managed_metadata_in_type(
-    data_type: &DataType,
-    current_fields: &HashMap<i64, &StructField>,
-) -> KernelResult<DataType> {
-    Ok(match data_type {
-        DataType::Struct(struct_type) => {
-            inherit_kernel_managed_metadata(struct_type, current_fields)?.into()
-        }
-        DataType::Array(array_type) => ArrayType::new(
-            inherit_kernel_managed_metadata_in_type(array_type.element_type(), current_fields)?,
-            array_type.contains_null(),
-        )
-        .into(),
-        DataType::Map(map_type) => MapType::new(
-            inherit_kernel_managed_metadata_in_type(map_type.key_type(), current_fields)?,
-            inherit_kernel_managed_metadata_in_type(map_type.value_type(), current_fields)?,
-            map_type.value_contains_null(),
-        )
-        .into(),
-        other => other.clone(),
-    })
+/// Copies the Kernel-maintained metadata of `current` onto its retained copy `field`.
+fn inherit_kernel_managed_metadata(field: &mut StructField, current: &StructField) {
+    let type_changes = ColumnMetadataKey::TypeChanges.as_ref();
+    if let Some(history) = current.metadata.get(type_changes) {
+        field
+            .metadata
+            .entry(type_changes.into())
+            .or_insert_with(|| history.clone());
+    }
+    field
+        .metadata
+        .retain(|key, _| !is_kernel_maintained_id_key(key.as_str()));
+    field.metadata.extend(
+        current
+            .metadata
+            .iter()
+            .filter(|(key, _)| is_kernel_maintained_id_key(key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
 }
 
 /// Validates a field that is new in the updated schema, including its nested fields.
@@ -349,8 +323,8 @@ fn validate_added_field(added: &FieldChange) -> KernelResult<()> {
     );
     reject_generated_or_identity_metadata(&added.field)?;
     for_each_struct_field_in(&added.field, |field| {
-        // As in Java's `validateUpdatedSchemaCompatibility`, every new struct field must be
-        // nullable, including fields nested in structs, arrays, and maps of the added field.
+        // Every new struct field must be nullable, including fields nested in structs, arrays, and
+        // maps of the added field.
         require!(
             field.is_nullable(),
             KernelError::schema(format!(
@@ -417,6 +391,12 @@ fn validate_field_update(update: &FieldUpdate) -> KernelResult<()> {
             // Validated and recorded by `type_widening::apply_type_changes`.
             FieldChangeType::TypeChanged => {}
             FieldChangeType::MetadataChanged => validate_metadata_change(update)?,
+            FieldChangeType::Moved { from } => {
+                return Err(KernelError::schema(format!(
+                    "Cannot move field from '{from}' to '{path}': fields cannot move to a \
+                     different parent"
+                )));
+            }
         }
     }
     Ok(())
@@ -463,9 +443,12 @@ fn validate_partition_columns_unchanged(
         else {
             continue;
         };
-        let Some(id) = current.column_mapping_id() else {
-            continue;
-        };
+        // Column mapping is enabled, so a partition field without an ID means a corrupt schema.
+        let id = current.column_mapping_id().ok_or_else(|| {
+            KernelError::invalid_protocol(format!(
+                "Partition column '{column}' has no column mapping id"
+            ))
+        })?;
         // Compare with the current field's name: the metadata may spell the column in another
         // case. Matching by ID also rejects dropping the column and re-adding one with the same
         // name, whose new physical name would orphan the existing partition values.
@@ -480,37 +463,51 @@ fn validate_partition_columns_unchanged(
     Ok(())
 }
 
-/// Rejects dropping or renaming a column listed in `delta.dataSkippingStatsColumns`, which names
-/// columns by logical path.
-pub(crate) fn validate_stats_columns_unchanged(
+/// Rejects dropping or renaming a column listed in `delta.dataSkippingStatsColumns`.
+///
+/// Kernel's stats collection resolves entries by exact name, while Delta Spark resolves them
+/// case-insensitively. An entry protects every column it resolves to either way, so neither
+/// engine loses the stats column or is left with an entry that names no column.
+fn validate_stats_columns_unchanged(
     columns: &[ColumnName],
     current_schema: &StructType,
     schema: &StructType,
 ) -> KernelResult<()> {
     for column in columns {
-        let Some(ids) = column_mapping_ids_at_path(current_schema, column) else {
-            continue;
-        };
-        require!(
-            column_mapping_ids_at_path(schema, column).as_ref() == Some(&ids),
-            KernelError::schema(format!(
-                "Cannot drop or rename column '{column}': it is listed in \
-                 delta.dataSkippingStatsColumns"
-            ))
-        );
+        for exact in [true, false] {
+            let Some(ids) = column_mapping_ids_at_path(current_schema, column, exact) else {
+                continue;
+            };
+            require!(
+                column_mapping_ids_at_path(schema, column, exact).as_ref() == Some(&ids),
+                KernelError::schema(format!(
+                    "Cannot drop or rename column '{column}': it is listed in \
+                     delta.dataSkippingStatsColumns"
+                ))
+            );
+        }
     }
     Ok(())
 }
 
-/// Returns the column-mapping IDs of the struct fields along `path`, matching names
-/// case-insensitively, or `None` if the path does not resolve.
-fn column_mapping_ids_at_path(schema: &StructType, path: &ColumnName) -> Option<Vec<i64>> {
+/// Returns the column-mapping IDs of the struct fields along `path`, or `None` if the path does
+/// not resolve. Names match exactly if `exact` is set, and case-insensitively otherwise.
+fn column_mapping_ids_at_path(
+    schema: &StructType,
+    path: &ColumnName,
+    exact: bool,
+) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
     let mut current = Some(schema);
     for segment in path.path() {
-        let field = current?
-            .fields()
-            .find(|field| field.name().eq_ignore_ascii_case(segment))?;
+        let fields = current?;
+        let field = if exact {
+            fields.field(segment)?
+        } else {
+            fields
+                .fields()
+                .find(|field| field.name().eq_ignore_ascii_case(segment))?
+        };
         ids.push(field.column_mapping_id()?);
         current = match field.data_type() {
             DataType::Struct(struct_type) => Some(struct_type),

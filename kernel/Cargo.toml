@@ -115,7 +115,7 @@ arrow-60 = ["dep:arrow_60", "dep:parquet_60", "dep:object_store_14"]
 arrow-conversion = ["need-arrow"]
 arrow-expression = ["need-arrow", "dep:chrono-tz"]
 
-# No-op: schema diffing is always compiled.
+# No-op, kept so existing manifests that enable it still build: schema diffing is always compiled.
 schema-diff = []
 
 # Declarative plan IR (experimental).

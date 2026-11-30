@@ -7,18 +7,19 @@ pub(crate) use column_mapping::get_any_level_column_physical_name;
 #[deprecated = "Enable internal-api and use TableConfiguration instead"]
 pub use column_mapping::validate_schema_column_mapping;
 pub(crate) use column_mapping::{
-    StaleAnnotationPolicy, assign_nested_cm_ids, column_mapping_mode, drop_column_mapping_metadata,
-    get_column_mapping_mode_from_properties, physical_to_logical_column_name_and_type,
+    StaleAnnotationPolicy, assign_column_mapping_to_existing_fields,
+    assign_iceberg_compat_nested_ids, column_mapping_mode, get_column_mapping_mode_from_properties,
+    max_column_id_seed, missing_max_column_id, physical_to_logical_column_name_and_type,
     schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
     try_assign_flat_column_mapping_info, validate_and_extract_column_mapping_annotations,
-    validate_column_mapping_id,
+    validate_column_mapping_id, validate_max_column_id_property,
 };
 #[internal_api]
 pub(crate) use column_mapping::{assign_column_mapping_metadata, find_max_column_id_in_schema};
 use delta_kernel_derive::internal_api;
 #[cfg(feature = "geo-type-in-dev")]
 pub(crate) use geospatial::validate_geospatial_feature_support;
-pub(crate) use iceberg_compat::v2::V2_VALIDATOR;
+pub(crate) use iceberg_compat::v2::{V2_VALIDATOR, check_no_deletion_vectors_support};
 pub(crate) use iceberg_compat::v3::V3_VALIDATOR;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) use iceberg_compat::v4::V4_VALIDATOR;
@@ -35,7 +36,10 @@ pub(crate) use timestamp_ntz::{
 
 use crate::actions::Protocol;
 use crate::expressions::Scalar;
+use crate::schema::collation_utils::schema_has_collations;
 use crate::schema::derive_macro_utils::ToDataType;
+use crate::schema::file_utils::schema_contains_file_type;
+use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{DataType, Schema, schema_has_invariants};
 use crate::table_properties::TableProperties;
 use crate::utils::require;
@@ -881,6 +885,26 @@ impl TableFeature {
     #[cfg(test)]
     pub(crate) const EMPTY_LIST: Vec<TableFeature> = vec![];
 
+    /// Returns the other form of a feature that has both a preview and a stable name, or `None`
+    /// for features with a single name.
+    pub(crate) fn alternate_form(&self) -> Option<TableFeature> {
+        match self {
+            TableFeature::VariantType => Some(TableFeature::VariantTypePreview),
+            TableFeature::VariantTypePreview => Some(TableFeature::VariantType),
+            TableFeature::VariantShredding => Some(TableFeature::VariantShreddingPreview),
+            TableFeature::VariantShreddingPreview => Some(TableFeature::VariantShredding),
+            TableFeature::TypeWidening => Some(TableFeature::TypeWideningPreview),
+            TableFeature::TypeWideningPreview => Some(TableFeature::TypeWidening),
+            TableFeature::Collations => Some(TableFeature::CollationsPreview),
+            TableFeature::CollationsPreview => Some(TableFeature::Collations),
+            TableFeature::FileType => Some(TableFeature::FileTypePreview),
+            TableFeature::FileTypePreview => Some(TableFeature::FileType),
+            TableFeature::CatalogManaged => Some(TableFeature::CatalogOwnedPreview),
+            TableFeature::CatalogOwnedPreview => Some(TableFeature::CatalogManaged),
+            _ => None,
+        }
+    }
+
     pub(crate) fn feature_type(&self) -> FeatureType {
         match self {
             TableFeature::CatalogManaged
@@ -1038,6 +1062,41 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
+/// Adds to `reader_features` and `writer_features` the features that the data types and annotations
+/// anywhere in `schema` (nested structs, arrays, and maps included) require: `variantType`,
+/// `fileType-preview`, `timestampNtz`, and `collations`.
+///
+/// The stable `fileType` feature is deliberately not written: the protocol change is still only
+/// proposed, and a stable feature name is permanent once it is in a table's protocol.
+///
+/// `invariants` is not derived here: CREATE TABLE enables it separately for non-null columns.
+pub(crate) fn add_schema_required_features(
+    schema: &Schema,
+    reader_features: &mut Vec<TableFeature>,
+    writer_features: &mut Vec<TableFeature>,
+) {
+    let required = [
+        (
+            schema_contains_variant_type(schema),
+            TableFeature::VariantType,
+        ),
+        (
+            schema_contains_file_type(schema),
+            TableFeature::FileTypePreview,
+        ),
+        (
+            schema_contains_timestamp_ntz(schema),
+            TableFeature::TimestampWithoutTimezone,
+        ),
+        (schema_has_collations(schema), TableFeature::Collations),
+    ];
+    for (is_required, feature) in required {
+        if is_required {
+            add_feature_to_lists(feature, reader_features, writer_features);
+        }
+    }
+}
+
 /// Add `feature` to the appropriate feature list(s) for its type, skipping duplicates.
 pub(crate) fn add_feature_to_lists(
     feature: TableFeature,
@@ -1170,8 +1229,20 @@ fn check_iceberg_native_v4_allowed_writer_features(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use strum::IntoEnumIterator as _;
 
     use super::*;
+
+    #[test]
+    fn alternate_form_pairs_features_symmetrically() {
+        for feature in TableFeature::iter() {
+            if let Some(other) = feature.alternate_form() {
+                assert_ne!(other, feature);
+                assert_eq!(other.alternate_form().as_ref(), Some(&feature), "{feature}");
+                assert_eq!(other.feature_type(), feature.feature_type(), "{feature}");
+            }
+        }
+    }
 
     #[test]
     fn test_unknown_features() {
@@ -1329,8 +1400,6 @@ mod tests {
 
     #[test]
     fn test_roundtrip_table_features() {
-        use strum::IntoEnumIterator as _;
-
         for feature in TableFeature::iter() {
             let expected = match feature {
                 TableFeature::AppendOnly => "appendOnly",

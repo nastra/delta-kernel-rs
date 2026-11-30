@@ -360,7 +360,10 @@ pub unsafe extern "C" fn update_table_txn_builder_set_nullable(
 /// Replaces the table schema with `schema`, the complete desired schema.
 ///
 /// Fields are identified by column-mapping ID, so retained fields must carry the column-mapping
-/// metadata from the snapshot schema; fields without it are new. See
+/// metadata from the snapshot schema; fields without it are new. An engine that builds `schema`
+/// from a visited snapshot schema must keep each retained field's `delta.columnMapping.id` and
+/// `delta.columnMapping.physicalName` metadata: a field that loses both is treated as dropped and
+/// re-added, and its existing data becomes unreadable. See
 /// `UpdateTableTransactionBuilder::with_updated_schema` for the supported changes. Build rejects
 /// combining this with add-column or set-nullable changes.
 ///

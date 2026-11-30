@@ -14,9 +14,9 @@ use crate::schema::validation::validate_schema;
 use crate::schema::{ColumnMetadataKey, DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, TableFeature, find_max_column_id_in_schema,
+    ColumnMappingMode, TableFeature, max_column_id_seed, missing_max_column_id,
     schema_has_column_mapping_metadata, strip_stray_column_mapping_metadata,
-    try_assign_flat_column_mapping_info, validate_column_mapping_id,
+    try_assign_flat_column_mapping_info, validate_max_column_id_property,
 };
 use crate::table_properties::COLUMN_MAPPING_MAX_COLUMN_ID;
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -141,17 +141,10 @@ pub(crate) fn apply_schema_operations(
     // allocator either trip the per-field validator on every preserved sibling or produce
     // out-of-range fresh ids.
     if let Some(seed) = current_max_column_id {
-        validate_column_mapping_id(seed).map_err(|e| {
-            KernelError::invalid_protocol(format!(
-                "Table property `delta.columnMapping.maxColumnId`: {e}"
-            ))
-        })?;
+        validate_max_column_id_property(seed)?;
     }
-
-    // When column mapping is enabled and the property is set, defensively take the max with
-    // the schema's actual max in case a non-conforming writer left the property stale.
     let mut max_id = if cm_enabled {
-        current_max_column_id.map(|cfg| cfg.max(find_max_column_id_in_schema(&schema).unwrap_or(0)))
+        current_max_column_id.map(|configured| max_column_id_seed(configured, &schema))
     } else {
         current_max_column_id
     };
@@ -159,23 +152,12 @@ pub(crate) fn apply_schema_operations(
     for op in operations {
         let mut root = DataType::from(schema);
         match op {
-            // Protocol feature checks for the field's data type (e.g. `timestampNtz`) happen
-            // later when the caller builds a new TableConfiguration from the evolved schema --
-            // the alter is rejected if the table doesn't already have the required feature
-            // enabled. This matches Spark, which also rejects with
-            // `DELTA_FEATURES_REQUIRE_MANUAL_ENABLEMENT` and requires the user to enable the
-            // feature explicitly before adding such a column.
+            // The caller derives the protocol features the field's data type needs (e.g.
+            // `timestampNtz`) in `prepare_update_table_metadata`, which also validates the final
+            // table configuration.
             SchemaOperation::AddColumn { parent, field } => {
                 reject_generated_or_identity_metadata(&field)?;
-                if field.is_metadata_column() {
-                    return Err(KernelError::schema(format!(
-                        "Cannot add column '{}': metadata columns are not allowed in a table schema",
-                        field.name()
-                    )));
-                }
-                if !matches!(field.data_type, DataType::Primitive(_)) {
-                    StructType::ensure_no_metadata_columns_in_field(&field)?;
-                }
+                reject_metadata_columns(&field)?;
                 // Validate field is nullable (Delta protocol requires added columns to be
                 // nullable so existing data files can return NULL for the new column)
                 // NOTE: non-nullable columns depend on invariants feature
@@ -189,12 +171,7 @@ pub(crate) fn apply_schema_operations(
                 // TODO: Reject caller-supplied column mapping IDs and physical names recursively.
                 // Preserving them can reuse a dropped column's historical identity.
                 let field = if cm_enabled {
-                    let id = max_id.as_mut().ok_or_else(|| {
-                        KernelError::invalid_protocol(
-                            "Column mapping is enabled but delta.columnMapping.maxColumnId \
-                             is not set in table properties",
-                        )
-                    })?;
+                    let id = max_id.as_mut().ok_or_else(missing_max_column_id)?;
                     // ALTER TABLE doesn't support icebergCompatV3 yet, so the new field never
                     // gets `delta.columnMapping.nested.ids` here. Tracking issue:
                     // <https://github.com/delta-io/delta-kernel-rs/issues/2492>
@@ -250,7 +227,7 @@ pub(crate) fn apply_schema_operations(
     })
 }
 
-/// Applies schema changes and returns the evolved metadata and logical schema.
+/// Applies schema changes and returns the evolved metadata.
 ///
 /// The result is not validated against the table protocol; callers derive any required protocol
 /// features and validate the final table configuration.
@@ -262,7 +239,7 @@ pub(crate) fn apply_schema_operations(
 pub(crate) fn evolve_metadata(
     table_config: &TableConfiguration,
     operations: Vec<SchemaOperation>,
-) -> KernelResult<(Metadata, SchemaRef)> {
+) -> KernelResult<Metadata> {
     let schema = Arc::unwrap_or_clone(table_config.logical_schema());
     let column_mapping_mode = table_config.column_mapping_mode();
     let current_max_column_id = table_config.table_properties().column_mapping_max_column_id;
@@ -293,15 +270,34 @@ pub(crate) fn evolve_metadata(
         evolved_schema
     };
 
-    let evolved_metadata = table_config
+    metadata_with_schema(table_config, evolved_schema, new_max_column_id)
+}
+
+/// Returns the table metadata with `schema`, and with `delta.columnMapping.maxColumnId` set to
+/// `new_max_column_id` if it is `Some`.
+pub(crate) fn metadata_with_schema(
+    table_config: &TableConfiguration,
+    schema: SchemaRef,
+    new_max_column_id: Option<i64>,
+) -> KernelResult<Metadata> {
+    Ok(table_config
         .metadata()
         .clone()
-        .with_schema(evolved_schema.clone())?
-        .fold_with(new_max_column_id, |evolved_metadata, id| {
-            evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
-        });
+        .with_schema(schema)?
+        .fold_with(new_max_column_id, |metadata, id| {
+            metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
+        }))
+}
 
-    Ok((evolved_metadata, evolved_schema))
+/// Rejects a field that is or contains a metadata column.
+pub(crate) fn reject_metadata_columns(field: &StructField) -> KernelResult<()> {
+    if field.is_metadata_column() {
+        return Err(KernelError::schema(format!(
+            "Column '{}' is a metadata column; metadata columns are not allowed in a table schema",
+            field.name()
+        )));
+    }
+    StructType::ensure_no_metadata_columns_in_field(field)
 }
 
 #[cfg(test)]
@@ -316,6 +312,7 @@ mod tests {
         ArrayType, ColumnMetadataKey, DataType, MapType, MetadataColumnSpec, MetadataValue,
         StructField, StructType, schema,
     };
+    use crate::table_features::find_max_column_id_in_schema;
 
     fn simple_schema() -> StructType {
         schema! {

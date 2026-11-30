@@ -3035,6 +3035,81 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn update_table_with_updated_schema_reports_errors(
+        #[values(true, false)] decode_error: bool,
+    ) -> delta_kernel::Result<()> {
+        let (store, test_engine, table_url) = test_utils::engine_store_setup(
+            &format!("test_update_with_updated_schema_error_{decode_error}"),
+            None,
+        );
+        let engine = engine_handle_for_store(Arc::clone(&store));
+        create_table(
+            &table_url,
+            schema_ref! { nullable "id": INTEGER },
+            "test-engine/1.0",
+            false,
+        )
+        .with_table_properties([("delta.columnMapping.mode", "name")])
+        .build(&test_engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&test_engine)?
+        .unwrap_committed();
+        let before = Snapshot::builder_for(table_url.as_str()).build(&test_engine)?;
+        let fields = vec![
+            before.schema().field("id").unwrap().clone(),
+            StructField::not_null("required", DataType::LONG),
+        ];
+        let schema = if decode_error {
+            EngineSchema {
+                schema: std::ptr::null_mut(),
+                visitor: visit_invalid_schema_not_struct,
+            }
+        } else {
+            EngineSchema {
+                schema: &fields as *const Vec<StructField> as *mut c_void,
+                visitor: visit_test_schema,
+            }
+        };
+
+        let snapshot =
+            unsafe { build_snapshot(ffi_str(table_url.as_str()), engine.shallow_copy()) };
+        let builder = unsafe {
+            ok_or_panic(new_update_table_txn_builder(
+                snapshot.shallow_copy(),
+                KernelUpdateTableOperation::AlterTable,
+                ffi_str("test-engine/1.0"),
+                false,
+                engine.shallow_copy(),
+            ))
+        };
+        // The setter consumes the builder even when the schema fails to decode.
+        let result = unsafe {
+            update_table_txn_builder_with_updated_schema(builder, &schema, engine.shallow_copy())
+        };
+        if decode_error {
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::SchemaError,
+                "Final returned id was not a struct",
+            );
+        } else {
+            let builder = ok_or_panic(result);
+            assert_extern_result_error_contains(
+                unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) },
+                FFIKernelError::SchemaError,
+                "Cannot add non-nullable field 'required'",
+            );
+        }
+        let after = Snapshot::builder_for(table_url.as_str()).build(&test_engine)?;
+        assert_eq!(after.version(), before.version());
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
+    #[rstest]
     #[case::zero(0)]
     #[case::two(2)]
     #[tokio::test]
