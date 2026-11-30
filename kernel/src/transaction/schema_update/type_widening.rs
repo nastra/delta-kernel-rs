@@ -71,6 +71,7 @@ pub(super) fn validate_partition_column_type_changes<'a>(
 }
 
 /// A type change recorded in `delta.typeChanges`.
+#[derive(Debug)]
 struct TypeChange {
     from_type: DataType,
     to_type: DataType,
@@ -99,14 +100,7 @@ pub(super) fn record_type_changes(
             "Cannot change metadata '{key}' of existing field '{path}'"
         ))
     );
-    let mut changes = Vec::new();
-    collect_type_changes(
-        current.data_type(),
-        field.data_type(),
-        &mut Vec::new(),
-        path,
-        &mut changes,
-    )?;
+    let changes = collect_type_changes(current.data_type(), field.data_type(), &[], path)?;
     let Some(first) = changes.first() else {
         return Ok(());
     };
@@ -168,41 +162,40 @@ impl TypeChange {
 fn collect_type_changes(
     current: &DataType,
     updated: &DataType,
-    container_path: &mut Vec<&'static str>,
+    container_path: &[&str],
     field_path: &str,
-    out: &mut Vec<TypeChange>,
-) -> KernelResult<()> {
-    let mut descend = |segment: &'static str,
-                       current: &DataType,
-                       updated: &DataType,
-                       out: &mut Vec<TypeChange>| {
-        container_path.push(segment);
-        let result = collect_type_changes(current, updated, container_path, field_path, out);
-        container_path.pop();
-        result
+) -> KernelResult<Vec<TypeChange>> {
+    let descend = |segment: &str, current: &DataType, updated: &DataType| {
+        collect_type_changes(
+            current,
+            updated,
+            &[container_path, &[segment]].concat(),
+            field_path,
+        )
     };
     match (current, updated) {
-        (DataType::Struct(_), DataType::Struct(_)) => Ok(()),
-        (DataType::Array(current), DataType::Array(updated)) => descend(
-            "element",
-            current.element_type(),
-            updated.element_type(),
-            out,
-        ),
-        (DataType::Map(current), DataType::Map(updated)) => {
-            descend("key", current.key_type(), updated.key_type(), out)?;
-            descend("value", current.value_type(), updated.value_type(), out)
+        (DataType::Struct(_), DataType::Struct(_)) => Ok(Vec::new()),
+        (DataType::Array(current), DataType::Array(updated)) => {
+            descend("element", current.element_type(), updated.element_type())
         }
-        _ if current == updated => Ok(()),
+        (DataType::Map(current), DataType::Map(updated)) => {
+            let mut changes = descend("key", current.key_type(), updated.key_type())?;
+            changes.extend(descend(
+                "value",
+                current.value_type(),
+                updated.value_type(),
+            )?);
+            Ok(changes)
+        }
+        _ if current == updated => Ok(Vec::new()),
         (DataType::Primitive(from), DataType::Primitive(to))
             if from.is_protocol_type_widening(to) =>
         {
-            out.push(TypeChange {
+            Ok(vec![TypeChange {
                 from_type: current.clone(),
                 to_type: updated.clone(),
                 field_path: (!container_path.is_empty()).then(|| container_path.join(".")),
-            });
-            Ok(())
+            }])
         }
         _ => {
             let location = match container_path.is_empty() {
@@ -246,9 +239,8 @@ mod tests {
         #[case] updated: DataType,
         #[case] expected: Value,
     ) {
-        let mut changes = Vec::new();
-        collect_type_changes(&current, &updated, &mut Vec::new(), "f", &mut changes).unwrap();
-        let changes: Vec<_> = changes
+        let changes: Vec<_> = collect_type_changes(&current, &updated, &[], "f")
+            .unwrap()
             .into_iter()
             .map(|change| change.into_json().unwrap())
             .collect();
@@ -271,8 +263,7 @@ mod tests {
         #[case] updated: DataType,
         #[case] expected: &str,
     ) {
-        let error = collect_type_changes(&current, &updated, &mut Vec::new(), "f", &mut Vec::new())
-            .unwrap_err();
+        let error = collect_type_changes(&current, &updated, &[], "f").unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
 
