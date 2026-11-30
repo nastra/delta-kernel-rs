@@ -374,6 +374,31 @@ mod tests {
     use super::*;
     use crate::schema::{ArrayType, MetadataValue, PrimitiveType, StructType, schema};
 
+    fn no_op_check(_: &TableConfiguration) -> KernelResult<()> {
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::always(IcebergCompatCheck::always(no_op_check), [true, true, true])]
+    #[case::write_only(IcebergCompatCheck::write_only(no_op_check), [false, true, true])]
+    #[case::metadata_update_only(
+        IcebergCompatCheck::metadata_update_only(no_op_check),
+        [false, false, true]
+    )]
+    fn check_runs_in_expected_contexts(
+        #[case] check: IcebergCompatCheck,
+        #[case] expected: [bool; 3],
+    ) {
+        let contexts = [
+            IcebergCompatValidationContext::TableConfiguration,
+            IcebergCompatValidationContext::Write,
+            IcebergCompatValidationContext::MetadataUpdate,
+        ];
+        for (context, expected) in contexts.into_iter().zip(expected) {
+            assert_eq!(check.runs_in(context), expected, "{context:?}");
+        }
+    }
+
     // === LegacyNestedIdsVisitor: parquet.field.nested.ids detection ===
 
     fn field_with_metadata(name: &str, dtype: impl Into<DataType>, key: &str) -> StructField {
