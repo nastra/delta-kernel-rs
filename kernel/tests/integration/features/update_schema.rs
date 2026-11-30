@@ -1320,6 +1320,43 @@ async fn updated_schema_keeps_kernel_maintained_ids_of_retained_fields() -> delt
     Ok(())
 }
 
+#[rstest]
+#[case::caller_drops(None)]
+#[case::caller_changes(Some(999))]
+#[tokio::test]
+async fn updated_schema_restores_existing_parquet_field_id(
+    #[case] caller_field_id: Option<i64>,
+) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let table_url = write_column_mapping_table(
+        &table_path,
+        &[],
+        &[("delta.columnMapping.maxColumnId", "2")],
+        &[("parquet.field.id", json!(1))],
+    )
+    .await?;
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let schema = snapshot.schema();
+    let a = field(&schema, "a");
+    let mut renamed = a.clone().with_name("c");
+    renamed.metadata.remove("parquet.field.id");
+    if let Some(id) = caller_field_id {
+        renamed = renamed.add_metadata([("parquet.field.id", MetadataValue::Number(id))]);
+    }
+    let committed = update_schema(
+        &snapshot,
+        engine.as_ref(),
+        with_fields([renamed, field(&schema, "b")]),
+    )?;
+    let c = field(&committed.schema(), "c");
+    assert_eq!(
+        c.get_config_value(&ColumnMetadataKey::ParquetFieldId),
+        Some(&MetadataValue::Number(1))
+    );
+    assert_same_identity(&a, &c);
+    Ok(())
+}
+
 #[tokio::test]
 async fn property_update_without_updated_schema_keeps_the_schema() -> delta_kernel::Result<()> {
     let (_temp_dir, _, engine, snapshot) = column_mapping_table(nested_schema(), &[])?;
@@ -1336,13 +1373,15 @@ async fn property_update_without_updated_schema_keeps_the_schema() -> delta_kern
     Ok(())
 }
 
-/// Writes version 0 of a column-mapping table by hand, with fields `a` (ID 1) and `b` (ID 2) and
-/// `configuration` in addition to `delta.columnMapping.mode = name`. This reaches table states
-/// that `create_table` does not produce.
+/// Writes version 0 of a column-mapping table by hand, with fields `a` (ID 1, plus
+/// `a_metadata`) and `b` (ID 2) and `configuration` in addition to
+/// `delta.columnMapping.mode = name`. This reaches table states that `create_table` does not
+/// produce.
 async fn write_column_mapping_table(
     table_path: &str,
     writer_features: &[&str],
     configuration: &[(&str, &str)],
+    a_metadata: &[(&str, serde_json::Value)],
 ) -> delta_kernel::Result<Url> {
     let table_url = Url::from_directory_path(table_path).unwrap();
     let column = |name: &str, id: i64| {
@@ -1356,7 +1395,11 @@ async fn write_column_mapping_table(
             },
         })
     };
-    let schema = json!({"type": "struct", "fields": [column("a", 1), column("b", 2)]});
+    let mut a = column("a", 1);
+    for (key, value) in a_metadata {
+        a["metadata"][*key] = value.clone();
+    }
+    let schema = json!({"type": "struct", "fields": [a, column("b", 2)]});
     let mut config = serde_json::Map::new();
     config.insert("delta.columnMapping.mode".into(), json!("name"));
     for (key, value) in configuration {
@@ -1407,6 +1450,7 @@ async fn updated_schema_is_rejected_on_tables_with_check_constraints(
             ("delta.columnMapping.maxColumnId", "2"),
             ("delta.constraints.positive", "a > 0"),
         ],
+        &[],
     )
     .await?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -1439,7 +1483,7 @@ async fn updated_schema_seeds_new_column_ids_from_max_column_id(
         .map(|id| ("delta.columnMapping.maxColumnId", id))
         .into_iter()
         .collect();
-    let table_url = write_column_mapping_table(&table_path, &[], &configuration).await?;
+    let table_url = write_column_mapping_table(&table_path, &[], &configuration, &[]).await?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let updated = with_fields(appended(
         &snapshot.schema(),
@@ -1770,7 +1814,7 @@ async fn check_constraint_guard_is_limited_to_updated_schema_with_constraints(
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let table_url =
-        write_column_mapping_table(&table_path, &["checkConstraints"], configuration).await?;
+        write_column_mapping_table(&table_path, &["checkConstraints"], configuration, &[]).await?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let added = StructField::nullable("c", DataType::LONG);
     let builder =
