@@ -694,8 +694,9 @@ fn flat_cm_info_for_nested_data_type(
 /// }
 /// ```
 ///
-/// Ids already recorded for a slot are kept, as in Java's `ColumnMapping.maybeUpdateFieldId`, so
-/// enabling IcebergCompat on an existing table only assigns ids to slots that have none.
+/// Ids already recorded for a slot are kept, so updates to an IcebergCompat table only assign ids
+/// to slots that have none. A recorded annotation that is not a JSON object, or a recorded slot id
+/// that is not an integer, is an error.
 pub(crate) fn assign_nested_cm_ids(
     schema: &StructType,
     max_id: &mut i64,
@@ -710,7 +711,7 @@ pub(crate) fn assign_nested_cm_ids(
             DataType::Struct(inner) => Ok(DataType::from(assign_nested_cm_ids(inner, max_id)?)),
             DataType::Array(array_type) => {
                 let element_path = format!("{path}.element");
-                let slot_id = nested_slot_id(nested_ids, &element_path, max_id);
+                let slot_id = nested_slot_id(nested_ids, &element_path, max_id)?;
                 reserve_file_subfield_ids(array_type.element_type(), slot_id, max_id)?;
                 let new_element =
                     walk(array_type.element_type(), max_id, &element_path, nested_ids)?;
@@ -722,10 +723,10 @@ pub(crate) fn assign_nested_cm_ids(
             DataType::Map(map_type) => {
                 let key_path = format!("{path}.key");
                 let value_path = format!("{path}.value");
-                let slot_id = nested_slot_id(nested_ids, &key_path, max_id);
+                let slot_id = nested_slot_id(nested_ids, &key_path, max_id)?;
                 reserve_file_subfield_ids(map_type.key_type(), slot_id, max_id)?;
                 let new_key = walk(map_type.key_type(), max_id, &key_path, nested_ids)?;
-                let slot_id = nested_slot_id(nested_ids, &value_path, max_id);
+                let slot_id = nested_slot_id(nested_ids, &value_path, max_id)?;
                 reserve_file_subfield_ids(map_type.value_type(), slot_id, max_id)?;
                 let new_value = walk(map_type.value_type(), max_id, &value_path, nested_ids)?;
                 Ok(DataType::from(MapType::new(
@@ -746,12 +747,16 @@ pub(crate) fn assign_nested_cm_ids(
         .fields()
         .map(|field| {
             let physical = expect_physical_name(field)?;
-            let mut nested_ids = match field
-                .metadata
-                .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
-            {
+            let key = ColumnMetadataKey::ColumnMappingNestedIds.as_ref();
+            let mut nested_ids = match field.metadata.get(key) {
+                None => NestedFieldIds::new(),
                 Some(MetadataValue::Other(serde_json::Value::Object(ids))) => ids.clone(),
-                _ => NestedFieldIds::new(),
+                Some(_) => {
+                    return Err(KernelError::invalid_protocol(format!(
+                        "'{key}' on field '{}' must be a JSON object",
+                        field.name()
+                    )));
+                }
             };
             let new_dt = walk(&field.data_type, max_id, &physical, &mut nested_ids)?;
             let mut new_field = field.clone();
@@ -766,14 +771,24 @@ pub(crate) fn assign_nested_cm_ids(
 }
 
 /// Returns the id recorded for `path` in `nested_ids`, or records and returns the next id.
-fn nested_slot_id(nested_ids: &mut NestedFieldIds, path: &str, max_id: &mut i64) -> i64 {
-    if let Some(id) = nested_ids.get(path).and_then(serde_json::Value::as_i64) {
+fn nested_slot_id(
+    nested_ids: &mut NestedFieldIds,
+    path: &str,
+    max_id: &mut i64,
+) -> KernelResult<i64> {
+    if let Some(entry) = nested_ids.get(path) {
+        let id = entry.as_i64().ok_or_else(|| {
+            KernelError::invalid_protocol(format!(
+                "'{}['{path}']' must be an integer, got {entry}",
+                ColumnMetadataKey::ColumnMappingNestedIds.as_ref()
+            ))
+        })?;
         *max_id = (*max_id).max(id);
-        return id;
+        return Ok(id);
     }
-    *max_id += 1;
-    nested_ids.insert(path.to_string(), serde_json::Value::from(*max_id));
-    *max_id
+    let id = next_column_mapping_id(max_id)?;
+    nested_ids.insert(path.to_string(), serde_json::Value::from(id));
+    Ok(id)
 }
 
 // Get the physical name for a field. Error if the field is missing the physical name annotation.
@@ -2851,8 +2866,7 @@ mod tests {
         assert_eq!(find_max_column_id_in_schema(&schema), Some(99));
     }
 
-    #[test]
-    fn assign_nested_cm_ids_keeps_recorded_slot_ids() {
+    fn map_field_with_nested_ids(nested_ids: serde_json::Value) -> StructField {
         let mut field = field_with_id(
             "m",
             MapType::new(DataType::INTEGER, DataType::INTEGER, false),
@@ -2864,9 +2878,16 @@ mod tests {
         );
         field.metadata.insert(
             ColumnMetadataKey::ColumnMappingNestedIds.as_ref().into(),
-            MetadataValue::Other(serde_json::json!({ "m.key": 7 })),
+            MetadataValue::Other(nested_ids),
         );
-        let mut max_id = 7;
+        field
+    }
+
+    /// A starting `max_id` below the recorded slot id checks that the recorded id raises it.
+    #[rstest::rstest]
+    fn assign_nested_cm_ids_keeps_recorded_slot_ids(#[values(1, 7)] start_max_id: i64) {
+        let field = map_field_with_nested_ids(serde_json::json!({ "m.key": 7 }));
+        let mut max_id = start_max_id;
         let schema = assign_nested_cm_ids(&schema! { (field) }, &mut max_id).unwrap();
         assert_eq!(
             schema
@@ -2879,5 +2900,26 @@ mod tests {
             })))
         );
         assert_eq!(max_id, 8);
+    }
+
+    #[rstest::rstest]
+    #[case::not_an_object(serde_json::json!([7]), "must be a JSON object")]
+    #[case::non_integer_slot_id(serde_json::json!({ "m.key": "7" }), "must be an integer")]
+    fn assign_nested_cm_ids_rejects_malformed_recorded_ids(
+        #[case] nested_ids: serde_json::Value,
+        #[case] expected: &str,
+    ) {
+        let field = map_field_with_nested_ids(nested_ids);
+        let error = assign_nested_cm_ids(&schema! { (field) }, &mut 7).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::at_protocol_cap(MAX_COLUMN_MAPPING_ID)]
+    #[case::at_i64_max(i64::MAX)]
+    fn assign_nested_cm_ids_rejects_slot_id_overflow(#[case] start_max_id: i64) {
+        let field = map_field_with_nested_ids(serde_json::json!({ "m.key": 2 }));
+        let mut max_id = start_max_id;
+        assert!(assign_nested_cm_ids(&schema! { (field) }, &mut max_id).is_err());
     }
 }
