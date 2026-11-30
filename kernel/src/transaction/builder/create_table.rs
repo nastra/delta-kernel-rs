@@ -208,13 +208,13 @@ fn ensure_table_does_not_exist(
 }
 
 /// Result of validating and transforming table properties.
-pub(super) struct ValidatedTableProperties {
+struct ValidatedTableProperties {
     /// Table properties with feature signals removed (to be stored in metadata)
-    pub(super) properties: HashMap<String, String>,
+    properties: HashMap<String, String>,
     /// Reader features extracted from feature signals (for ReaderWriter features)
-    pub(super) reader_features: Vec<TableFeature>,
+    reader_features: Vec<TableFeature>,
     /// Writer features extracted from feature signals (for all features)
-    pub(super) writer_features: Vec<TableFeature>,
+    writer_features: Vec<TableFeature>,
 }
 
 impl ValidatedTableProperties {
@@ -381,65 +381,40 @@ fn apply_data_layout(
     }
 }
 
-/// Conditionally adds the `variantType` feature to the protocol when the schema contains Variant
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-pub(super) fn maybe_enable_variant_type(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_contains_variant_type(schema) {
-        add_feature_to_lists(
-            TableFeature::VariantType,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `fileType-preview` feature to the protocol when the schema contains File
-/// columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
+/// Adds to `reader_features` and `writer_features` the features that the data types and annotations
+/// anywhere in `schema` (nested structs, arrays, and maps included) require: `variantType`,
+/// `fileType-preview`, `timestampNtz`, and `collations`. CREATE TABLE and updates of existing tables
+/// share this detector so both derive the same features from a schema.
 ///
 /// The stable `fileType` feature is deliberately not written: the protocol change is still only
 /// proposed, and a stable feature name is permanent once it is in a table's protocol.
-pub(super) fn maybe_enable_file_type_preview(
+///
+/// `invariants` is not derived here: only CREATE TABLE enables it, for non-null columns (see
+/// `maybe_enable_invariants`).
+pub(super) fn add_schema_required_features(
     schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
+    reader_features: &mut Vec<TableFeature>,
+    writer_features: &mut Vec<TableFeature>,
 ) {
-    if schema_contains_file_type(schema) {
-        add_feature_to_lists(
+    let required = [
+        (
+            schema_contains_variant_type(schema),
+            TableFeature::VariantType,
+        ),
+        (
+            schema_contains_file_type(schema),
             TableFeature::FileTypePreview,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Conditionally adds the `timestampNtz` feature to the protocol when the schema contains
-/// TimestampNTZ columns anywhere in the schema tree (top-level, nested structs, arrays, maps).
-pub(super) fn maybe_enable_timestamp_ntz(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_contains_timestamp_ntz(schema) {
-        add_feature_to_lists(
+        ),
+        (
+            schema_contains_timestamp_ntz(schema),
             TableFeature::TimestampWithoutTimezone,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
-    }
-}
-
-/// Adds the stable collation feature for annotated schemas.
-pub(super) fn maybe_enable_collations(
-    schema: &SchemaRef,
-    validated: &mut ValidatedTableProperties,
-) {
-    if schema_has_collations(schema) {
-        add_feature_to_lists(
-            TableFeature::Collations,
-            &mut validated.reader_features,
-            &mut validated.writer_features,
-        );
+        ),
+        (schema_has_collations(schema), TableFeature::Collations),
+    ];
+    for (is_required, feature) in required {
+        if is_required {
+            add_feature_to_lists(feature, reader_features, writer_features);
+        }
     }
 }
 
@@ -1155,10 +1130,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         )?;
 
         // Schema-driven auto-enablement: detect types or annotations that require a feature
-        maybe_enable_variant_type(&effective_schema, &mut validated);
-        maybe_enable_file_type_preview(&effective_schema, &mut validated);
-        maybe_enable_timestamp_ntz(&effective_schema, &mut validated);
-        maybe_enable_collations(&effective_schema, &mut validated);
+        add_schema_required_features(
+            &effective_schema,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
         maybe_enable_invariants(&effective_schema, &mut validated);
 
         // Property-driven auto-enablement: check enablement properties
@@ -1905,9 +1881,11 @@ mod tests {
             writer_features: vec![],
         };
 
-        maybe_enable_variant_type(&schema, &mut validated);
-        maybe_enable_file_type_preview(&schema, &mut validated);
-        maybe_enable_timestamp_ntz(&schema, &mut validated);
+        add_schema_required_features(
+            &schema,
+            &mut validated.reader_features,
+            &mut validated.writer_features,
+        );
 
         for feature in expected_features {
             assert!(

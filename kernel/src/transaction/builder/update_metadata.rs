@@ -10,10 +10,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::create_table::{
-    ValidatedTableProperties, maybe_enable_collations, maybe_enable_file_type_preview,
-    maybe_enable_timestamp_ntz, maybe_enable_variant_type,
-};
+use super::create_table::add_schema_required_features;
 use crate::actions::{Metadata, Protocol};
 use crate::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
@@ -87,27 +84,16 @@ pub(super) fn prepare_update_table_metadata(
         requested.with_schema(schema.clone())?
     };
 
-    let mut derived = ValidatedTableProperties {
-        properties: HashMap::new(),
-        reader_features: Vec::new(),
-        writer_features: Vec::new(),
-    };
+    let mut reader_features = Vec::new();
+    let mut writer_features = Vec::new();
     if enables_column_mapping {
         add_feature_to_lists(
             TableFeature::ColumnMapping,
-            &mut derived.reader_features,
-            &mut derived.writer_features,
+            &mut reader_features,
+            &mut writer_features,
         );
     }
-    maybe_enable_variant_type(&schema, &mut derived);
-    maybe_enable_timestamp_ntz(&schema, &mut derived);
-    maybe_enable_collations(&schema, &mut derived);
-    maybe_enable_file_type_preview(&schema, &mut derived);
-    let ValidatedTableProperties {
-        mut reader_features,
-        mut writer_features,
-        ..
-    } = derived;
+    add_schema_required_features(&schema, &mut reader_features, &mut writer_features);
     ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
     reader_features.retain(|feature| !is_already_supported(read_config, feature));
     writer_features.retain(|feature| !is_already_supported(read_config, feature));
