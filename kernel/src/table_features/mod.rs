@@ -1065,33 +1065,31 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
-/// Adds to `reader_features` and `writer_features` every feature that a data type or field
-/// annotation anywhere in `schema` (nested structs, arrays, and maps included) requires.
+/// Each schema predicate paired with the feature a schema that matches it requires. Nested
+/// structs, arrays, and maps count. `TableConfiguration::try_new` rejects a schema that matches a
+/// predicate when the protocol supports neither form of its feature.
 ///
 /// The stable `fileType` feature is deliberately not written: the protocol change is still only
 /// proposed, and a stable feature name is permanent once it is in a table's protocol.
+pub(crate) const SCHEMA_REQUIRED_FEATURES: [(fn(&Schema) -> bool, TableFeature); 4] = [
+    (schema_contains_variant_type, TableFeature::VariantType),
+    (schema_contains_file_type, TableFeature::FileTypePreview),
+    (
+        schema_contains_timestamp_ntz,
+        TableFeature::TimestampWithoutTimezone,
+    ),
+    (schema_has_collations, TableFeature::Collations),
+];
+
+/// Adds to `reader_features` and `writer_features` every feature in [`SCHEMA_REQUIRED_FEATURES`]
+/// that `schema` requires.
 pub(crate) fn add_schema_required_features(
     schema: &Schema,
     reader_features: &mut Vec<TableFeature>,
     writer_features: &mut Vec<TableFeature>,
 ) {
-    let required = [
-        (
-            schema_contains_variant_type(schema),
-            TableFeature::VariantType,
-        ),
-        (
-            schema_contains_file_type(schema),
-            TableFeature::FileTypePreview,
-        ),
-        (
-            schema_contains_timestamp_ntz(schema),
-            TableFeature::TimestampWithoutTimezone,
-        ),
-        (schema_has_collations(schema), TableFeature::Collations),
-    ];
-    for (is_required, feature) in required {
-        if is_required {
+    for (is_required, feature) in SCHEMA_REQUIRED_FEATURES {
+        if is_required(schema) {
             add_feature_to_lists(feature, reader_features, writer_features);
         }
     }

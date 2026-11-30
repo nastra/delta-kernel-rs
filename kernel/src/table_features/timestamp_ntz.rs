@@ -10,8 +10,7 @@ use crate::{KernelError, KernelResult};
 /// Validates that if a table schema contains TIMESTAMP_NTZ columns, the table must have the
 /// TimestampWithoutTimezone feature in both reader and writer features.
 pub(crate) fn validate_timestamp_ntz_feature_support(tc: &TableConfiguration) -> KernelResult<()> {
-    let protocol = tc.protocol();
-    if !protocol.has_table_feature(&TableFeature::TimestampWithoutTimezone) {
+    if !tc.is_feature_supported(&TableFeature::TimestampWithoutTimezone) {
         require!(
             !schema_contains_timestamp_ntz(&tc.logical_schema()),
             KernelError::unsupported(

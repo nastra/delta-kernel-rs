@@ -922,10 +922,7 @@ impl TableConfiguration {
 
     /// Returns whether the protocol declares stable or preview collation support.
     pub(crate) fn has_collations_feature(&self) -> bool {
-        self.protocol.has_table_feature(&TableFeature::Collations)
-            || self
-                .protocol
-                .has_table_feature(&TableFeature::CollationsPreview)
+        self.is_feature_supported_in_any_form(&TableFeature::Collations)
     }
 
     /// Returns `true` if the schema has generation expressions.
@@ -1013,8 +1010,7 @@ impl TableConfiguration {
     /// table feature).
     #[internal_api]
     pub(crate) fn is_catalog_managed(&self) -> bool {
-        self.is_feature_supported(&TableFeature::CatalogManaged)
-            || self.is_feature_supported(&TableFeature::CatalogOwnedPreview)
+        self.is_feature_supported_in_any_form(&TableFeature::CatalogManaged)
     }
 
     /// The [`ColumnMappingMode`] for this table at this version.
